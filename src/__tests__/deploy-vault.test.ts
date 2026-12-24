@@ -1,22 +1,20 @@
 import { describe, it, expect } from "vitest";
 import { validateDeployParams } from "@/lib/deploy-vault";
-import { SignerKind } from "@latticekeep/sdk";
+import { SignerKind, SignerRole } from "@latticekeep/sdk";
 
 describe("validateDeployParams", () => {
   const baseParams = {
     feePayerPublicKey: "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7",
     initialSigners: [
       {
-        publicKey: new Uint8Array(32),
+        id: new Uint8Array(32),
         kind: SignerKind.Ed25519,
-        role: 0 as const,
-        name: "test",
+        role: SignerRole.Owner,
       },
       {
-        publicKey: new Uint8Array(2528),
+        id: new Uint8Array(32),
         kind: SignerKind.MlDsa44,
-        role: 0 as const,
-        name: "pq",
+        role: SignerRole.Owner,
       },
     ],
     authMode: {
@@ -29,7 +27,6 @@ describe("validateDeployParams", () => {
       enabled: false,
       threshold: 0,
       delayLedgers: 0,
-      guardians: [],
     },
     initialPolicies: [],
   };
@@ -52,10 +49,9 @@ describe("validateDeployParams", () => {
       ...baseParams,
       initialSigners: [
         {
-          publicKey: new Uint8Array(2528),
+          id: new Uint8Array(32),
           kind: SignerKind.MlDsa44,
-          role: 0 as const,
-          name: "pq",
+          role: SignerRole.Owner,
         },
       ],
       authMode: {
@@ -89,7 +85,6 @@ describe("validateDeployParams", () => {
         enabled: true,
         threshold: 1,
         delayLedgers: 50,
-        guardians: [],
       },
     });
     expect(errors).toContain("Guardian delay must exceed timelock");
