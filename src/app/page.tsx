@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { Shield, ArrowRight, Lock, Cpu } from "lucide-react";
+import { VaultFlowVisualizer } from "@/components/visualizer/VaultFlowVisualizer";
 
 export default function Home() {
   return (
@@ -52,6 +53,10 @@ export default function Home() {
         <p className="mt-8 text-xs text-lattice-muted/60">
           Testnet Only &middot; No Real Funds &middot; Experimental Software
         </p>
+      </div>
+
+      <div className="mx-auto mt-12 w-full max-w-6xl">
+        <VaultFlowVisualizer defaultMode="explorer" />
       </div>
     </main>
   );
