@@ -1,0 +1,31 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --lattice-dark: #0a0e1a;
+  --lattice-panel: #111827;
+  --lattice-border: #1e293b;
+  --lattice-accent: #6366f1;
+}
+
+body {
+  background-color: var(--lattice-dark);
+  color: #e2e8f0;
+  font-family: system-ui, -apple-system, sans-serif;
+}
+
+@keyframes flow-pulse {
+  0% { stroke-dashoffset: 24; }
+  100% { stroke-dashoffset: 0; }
+}
+
+.flow-animated {
+  stroke-dasharray: 12 12;
+  animation: flow-pulse 1s linear infinite;
+}
+
+.flow-animated-reverse {
+  stroke-dasharray: 12 12;
+  animation: flow-pulse 1s linear infinite reverse;
+}
