@@ -11,12 +11,22 @@ export interface SyncResult {
   latestLedger: number;
 }
 
+const RPC_RETENTION_WINDOW = 10_000;
+
 export async function syncVaultEvents(vaultId: string): Promise<SyncResult> {
   const server = getRpcServer();
-  const startLedger = await getMaxEventLedger(vaultId);
+  const lastIndexed = await getMaxEventLedger(vaultId);
+
+  const latestLedgerResponse = await server.getLatestLedger();
+  const latestNetworkLedger = latestLedgerResponse.sequence;
+
+  const minAllowedLedger = Math.max(1, latestNetworkLedger - RPC_RETENTION_WINDOW);
+  const startLedger = lastIndexed > 0
+    ? Math.max(lastIndexed + 1, minAllowedLedger)
+    : minAllowedLedger;
 
   const response = await server.getEvents({
-    startLedger: startLedger > 0 ? startLedger : 1,
+    startLedger,
     filters: [
       {
         type: "contract",
