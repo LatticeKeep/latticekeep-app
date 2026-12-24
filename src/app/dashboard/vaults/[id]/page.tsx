@@ -8,9 +8,12 @@ import {
   Copy,
   CheckCircle,
   FileText,
+  Plus,
 } from "lucide-react";
 import type { Vault } from "@/lib/db/schema";
 import type { Proposal } from "@/lib/db/schema";
+import { VaultFlowVisualizer } from "@/components/visualizer/VaultFlowVisualizer";
+import { ProposalComposer } from "@/components/vault/ProposalComposer";
 
 function CopyButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
@@ -43,6 +46,7 @@ export default function VaultDetailPage({
   const [proposals, setProposals] = useState<Proposal[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [showComposer, setShowComposer] = useState(false);
 
   useEffect(() => {
     Promise.all([
@@ -138,13 +142,33 @@ export default function VaultDetailPage({
         </div>
       </div>
 
+      <VaultFlowVisualizer
+        defaultMode="live-trace"
+        activeVaultId={vault.contractId}
+      />
+
       <div>
         <div className="flex items-center justify-between">
           <h2 className="text-lg font-medium text-white">Proposals</h2>
-          <span className="text-sm text-lattice-muted">
-            {proposals.length} total
-          </span>
+          <div className="flex items-center gap-2">
+            <span className="text-sm text-lattice-muted">
+              {proposals.length} total
+            </span>
+            <button
+              onClick={() => setShowComposer(!showComposer)}
+              className="flex items-center gap-1 rounded-md bg-lattice-accent px-3 py-1.5 text-xs font-medium text-white"
+            >
+              <Plus className="h-3 w-3" />
+              New Proposal
+            </button>
+          </div>
         </div>
+
+        {showComposer && (
+          <div className="mt-4">
+            <ProposalComposer vaultId={vault.contractId} />
+          </div>
+        )}
 
         {proposals.length === 0 ? (
           <div className="mt-4 rounded-lg border border-lattice-border bg-lattice-panel p-6 text-center">
@@ -156,9 +180,10 @@ export default function VaultDetailPage({
         ) : (
           <div className="mt-4 space-y-2">
             {proposals.map((p) => (
-              <div
+              <Link
                 key={p.id}
-                className="flex items-center justify-between rounded-lg border border-lattice-border bg-lattice-panel p-4"
+                href={`/dashboard/proposals/${p.id}?vault=${vault.contractId}`}
+                className="flex items-center justify-between rounded-lg border border-lattice-border bg-lattice-panel p-4 transition-colors hover:border-lattice-accent/40"
               >
                 <div>
                   <p className="text-sm font-medium text-white">{p.title}</p>
@@ -178,7 +203,7 @@ export default function VaultDetailPage({
                 >
                   {p.status}
                 </span>
-              </div>
+              </Link>
             ))}
           </div>
         )}

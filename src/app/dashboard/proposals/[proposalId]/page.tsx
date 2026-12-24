@@ -1,16 +1,17 @@
 "use client";
 
-import { useEffect, useState, use } from "react";
+import { useEffect, useState, use, useCallback } from "react";
 import Link from "next/link";
 import {
   ArrowLeft,
   FileText,
-  Clock,
   CheckCircle,
   PenTool,
-  Loader2,
+  ExternalLink,
 } from "lucide-react";
 import type { Proposal, PartialSignature } from "@/lib/db/schema";
+import { VaultFlowVisualizer } from "@/components/visualizer/VaultFlowVisualizer";
+import { ProposalActionsPanel, SimulationPanel } from "@/components/vault/ProposalActionsPanel";
 
 const SIGNER_KIND_LABELS: Record<number, string> = {
   0: "Ed25519",
@@ -18,6 +19,16 @@ const SIGNER_KIND_LABELS: Record<number, string> = {
   2: "ML-DSA-65",
   3: "ML-DSA-87",
 };
+
+interface SimResult {
+  success: boolean;
+  cpuInstructions: number;
+  readBytes: number;
+  writeBytes: number;
+  estimatedFeeStroops: string;
+  envelopeBytes: number;
+  vaultError?: { code: number; name: string; message: string };
+}
 
 export default function ProposalDetailPage({
   params,
@@ -28,61 +39,61 @@ export default function ProposalDetailPage({
   const [proposal, setProposal] = useState<Proposal | null>(null);
   const [signatures, setSignatures] = useState<PartialSignature[]>([]);
   const [loading, setLoading] = useState(true);
-  const [simulating, setSimulating] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [simResult, setSimResult] = useState<SimResult | null>(null);
+  const [txHash, setTxHash] = useState<string | null>(null);
+  const [vaultId, setVaultId] = useState<string | null>(null);
 
-  useEffect(() => {
-    Promise.all([
-      fetch(`/api/proposals/${proposalId}/signatures`).then(async (r) => {
-        if (!r.ok) return { error: true, sigs: [] };
-        return { error: false, sigs: await r.json() };
-      }),
-    ])
-      .then(([sigResult]) => {
-        if (sigResult.error) {
-          setError("Failed to load proposal");
-          return;
-        }
-        setSignatures(Array.isArray(sigResult.sigs) ? sigResult.sigs : []);
-      })
-      .finally(() => setLoading(false));
-
-    fetch(`/api/proposals/${proposalId}/signatures`)
-      .then(() => {})
-      .catch(() => {});
-  }, [proposalId]);
-
-  useEffect(() => {
-    const searchParams = new URLSearchParams(window.location.search);
-    const vaultId = searchParams.get("vault");
-    if (!vaultId) return;
-
-    fetch(`/api/vaults/${vaultId}/proposals`)
-      .then((r) => r.json())
-      .then((proposals: Proposal[]) => {
-        const found = proposals.find((p) => p.id === proposalId);
-        if (found) setProposal(found);
-      })
-      .catch(() => {});
-  }, [proposalId]);
-
-  async function handleSimulate() {
-    setSimulating(true);
+  const loadData = useCallback(async () => {
     try {
-      const res = await fetch(`/api/proposals/${proposalId}/simulate`, {
-        method: "POST",
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error ?? "Simulation failed");
-      if (proposal) {
-        setProposal({ ...proposal, lastSimJson: data.simulation });
+      const searchParams = new URLSearchParams(window.location.search);
+      const vid = searchParams.get("vault");
+      if (vid) setVaultId(vid);
+
+      const sigRes = await fetch(`/api/proposals/${proposalId}/signatures`);
+      if (sigRes.ok) {
+        const sigs = await sigRes.json();
+        setSignatures(Array.isArray(sigs) ? sigs : []);
       }
-    } catch {
-      // simulation failure is non-critical
+
+      if (vid) {
+        const propRes = await fetch(`/api/vaults/${vid}/proposals`);
+        if (propRes.ok) {
+          const proposals: Proposal[] = await propRes.json();
+          const found = proposals.find((p) => p.id === proposalId);
+          if (found) {
+            setProposal(found);
+            if (found.lastSimJson) {
+              setSimResult(found.lastSimJson as SimResult);
+            }
+          }
+        }
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load proposal");
     } finally {
-      setSimulating(false);
+      setLoading(false);
     }
-  }
+  }, [proposalId]);
+
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
+
+  const handleSignatureAdded = useCallback(() => {
+    loadData();
+  }, [loadData]);
+
+  const handleSimulated = useCallback((result: SimResult) => {
+    setSimResult(result);
+  }, []);
+
+  const handleSubmitted = useCallback((hash: string) => {
+    setTxHash(hash);
+    if (proposal) {
+      setProposal({ ...proposal, status: "executed", txHash: hash });
+    }
+  }, [proposal]);
 
   if (loading) {
     return (
@@ -92,14 +103,34 @@ export default function ProposalDetailPage({
     );
   }
 
+  const visualizerConfig = proposal
+    ? {
+        authMode: {
+          tag: "HybridRequired",
+          config: { minEd25519: 1, minMldsa: 1 },
+        },
+      }
+    : undefined;
+
+  const visualizerSigs = signatures.map((s) => ({
+    signerKind: s.signerKind,
+  }));
+
+  const visualizerSimResult = simResult
+    ? {
+        success: simResult.success,
+        errorCode: simResult.vaultError?.code,
+      }
+    : undefined;
+
   return (
-    <div className="mx-auto max-w-2xl space-y-6">
+    <div className="mx-auto max-w-3xl space-y-6">
       <Link
-        href="/dashboard/vaults"
+        href={vaultId ? `/dashboard/vaults/${vaultId}` : "/dashboard/vaults"}
         className="inline-flex items-center gap-1 text-sm text-lattice-muted hover:text-white"
       >
         <ArrowLeft className="h-4 w-4" />
-        Back to vaults
+        Back to vault
       </Link>
 
       {error && (
@@ -149,21 +180,41 @@ export default function ProposalDetailPage({
             </div>
           </div>
 
-          <div className="mt-4 flex gap-3 border-t border-lattice-border pt-4">
-            <button
-              onClick={handleSimulate}
-              disabled={simulating}
-              className="flex items-center gap-2 rounded-md bg-lattice-panel border border-lattice-border px-4 py-2 text-sm text-lattice-muted transition-colors hover:text-white disabled:opacity-50"
-            >
-              {simulating ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <Clock className="h-4 w-4" />
-              )}
-              Simulate
-            </button>
+          {txHash && (
+            <div className="mt-4 border-t border-lattice-border pt-4">
+              <a
+                href={`https://stellar.expert/explorer/testnet/tx/${txHash}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center gap-1 text-sm text-lattice-accent hover:underline"
+              >
+                View on StellarExpert <ExternalLink className="h-3 w-3" />
+              </a>
+            </div>
+          )}
+
+          <div className="mt-4 border-t border-lattice-border pt-4">
+            <ProposalActionsPanel
+              proposal={proposal}
+              signatures={signatures}
+              onSignatureAdded={handleSignatureAdded}
+              onSimulated={handleSimulated}
+              onSubmitted={handleSubmitted}
+            />
           </div>
         </div>
+      )}
+
+      <SimulationPanel result={simResult} />
+
+      {vaultId && (
+        <VaultFlowVisualizer
+          defaultMode="live-trace"
+          vaultConfig={visualizerConfig}
+          collectedSignatures={visualizerSigs}
+          simulationResult={visualizerSimResult}
+          activeVaultId={vaultId}
+        />
       )}
 
       <div>
@@ -175,8 +226,7 @@ export default function ProposalDetailPage({
           <div className="mt-4 rounded-lg border border-lattice-border bg-lattice-panel p-6 text-center">
             <PenTool className="mx-auto h-8 w-8 text-lattice-muted" />
             <p className="mt-2 text-sm text-lattice-muted">
-              No signatures collected yet. Use the SDK or CLI to add
-              signatures.
+              No signatures collected yet. Use the signing controls above.
             </p>
           </div>
         ) : (
