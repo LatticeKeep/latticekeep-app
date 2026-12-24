@@ -14,6 +14,7 @@ import type { Vault } from "@/lib/db/schema";
 import type { Proposal } from "@/lib/db/schema";
 import { VaultFlowVisualizer } from "@/components/visualizer/VaultFlowVisualizer";
 import { ProposalComposer } from "@/components/vault/ProposalComposer";
+import { VaultTabs } from "@/components/vault/VaultTabs";
 
 function CopyButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
@@ -146,6 +147,8 @@ export default function VaultDetailPage({
         defaultMode="live-trace"
         activeVaultId={vault.contractId}
       />
+
+      <VaultTabs vaultId={vault.contractId} />
 
       <div>
         <div className="flex items-center justify-between">
