@@ -1,5 +1,7 @@
 import type { Metadata } from "next";
 import "./globals.css";
+import { TestnetBanner } from "@/components/layout/TestnetBanner";
+import { WalletProvider } from "@/components/wallet/WalletProvider";
 
 export const metadata: Metadata = {
   title: "LatticeKeep — Hybrid Post-Quantum Treasury",
@@ -14,7 +16,12 @@ export default function RootLayout({
 }) {
   return (
     <html lang="en" className="dark">
-      <body className="min-h-screen antialiased">{children}</body>
+      <body className="min-h-screen antialiased">
+        <WalletProvider>
+          <TestnetBanner />
+          {children}
+        </WalletProvider>
+      </body>
     </html>
   );
 }
