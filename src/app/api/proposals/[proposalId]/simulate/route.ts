@@ -1,11 +1,10 @@
 import { NextResponse } from "next/server";
 import { getProposal, listSignatures, updateProposalSimulation } from "@/lib/db/queries";
 import { isDatabaseConfigured } from "@/lib/db";
-import { getRpcServer } from "@/lib/stellar";
-import { STELLAR_NETWORK_PASSPHRASE } from "@/lib/config";
-import { parseContractError } from "@latticekeep/sdk";
-import type { SignerSignatureInput } from "@latticekeep/sdk";
-import { TransactionBuilder } from "@stellar/stellar-sdk";
+import { getRpcServer, getVaultClient } from "@/lib/stellar";
+import { Account } from "@stellar/stellar-sdk";
+import { buildSignedOrSimulatedProposalTx } from "@/lib/proposal-tx";
+import type { DummySignerDescriptor, SignerKind } from "@latticekeep/sdk";
 
 export async function POST(
   request: Request,
@@ -28,11 +27,8 @@ export async function POST(
   }
 
   try {
-    const server = getRpcServer();
-    const sigs = await listSignatures(proposalId);
-
     const body: Record<string, unknown> = await request.json().catch(() => ({}));
-    const _useDummyPass = body["useDummyPass"] === true;
+    const useDummyPass = body["useDummyPass"] === true;
 
     const payloadJson = proposal.payloadJson as Record<string, unknown>;
     const feePayerPublicKey = payloadJson["feePayerPublicKey"] as string | undefined;
@@ -44,73 +40,58 @@ export async function POST(
       );
     }
 
-    const _collectedSignatures: SignerSignatureInput[] = sigs.map((sig) => ({
-      signerId: Uint8Array.from(Buffer.from(sig.signerIdHex, "hex")),
-      sigData: Uint8Array.from(Buffer.from(sig.sigDataBase64, "base64")),
-    }));
+    const sigs = await listSignatures(proposalId);
 
-    const tx = TransactionBuilder.fromXDR(
-      proposal.authEntryXdr,
-      STELLAR_NETWORK_PASSPHRASE,
-    );
+    let dummySignerDescriptors: DummySignerDescriptor[] | undefined;
 
-    const sim = await server.simulateTransaction(tx);
-    const simJson = JSON.parse(JSON.stringify(sim));
-
-    let simSuccess = true;
-    let vaultError: { code: number; name: string; message: string } | undefined;
-    let cpuInstructions = 0;
-    let readBytes = 0;
-    const writeBytes = 0;
-    let estimatedFeeStroops = "0";
-    let envelopeBytes = 0;
-
-    if ("error" in simJson && simJson.error) {
-      simSuccess = false;
-      const errorStr = typeof simJson.error === "string"
-        ? simJson.error
-        : JSON.stringify(simJson.error);
-      const codeMatch = errorStr.match(/(\d{4})/);
-      if (codeMatch) {
-        const code = parseInt(codeMatch[1], 10);
-        const info = parseContractError(code);
-        vaultError = info
-          ? { code: info.code, name: info.name, message: errorStr }
-          : { code, name: "UnknownError", message: errorStr };
-      }
+    if (useDummyPass && sigs.length === 0) {
+      const server = getRpcServer();
+      const accountInfo = await server.getAccount(feePayerPublicKey);
+      const sourceAccount = new Account(feePayerPublicKey, accountInfo.sequenceNumber());
+      const client = getVaultClient(proposal.vaultId);
+      const signers = await client.listSigners(sourceAccount);
+      dummySignerDescriptors = signers.map((s) => ({
+        signerId: s.id,
+        kind: s.kind as SignerKind,
+      }));
     }
 
-    if (simJson.cost) {
-      cpuInstructions = parseInt(simJson.cost.cpuInsns, 10) || 0;
-      readBytes = parseInt(simJson.cost.memBytes, 10) || 0;
-    }
+    const result = await buildSignedOrSimulatedProposalTx({
+      proposal: {
+        vaultId: proposal.vaultId,
+        kind: proposal.kind,
+        payloadJson: proposal.payloadJson as Record<string, unknown>,
+        authEntryXdr: proposal.authEntryXdr,
+        nonce: proposal.nonce,
+        expirationLedger: proposal.expirationLedger,
+      },
+      signatures: sigs.map((s) => ({
+        signerIdHex: s.signerIdHex,
+        signerKind: s.signerKind,
+        sigDataBase64: s.sigDataBase64,
+      })),
+      feePayerPublicKey,
+      useDummyPass,
+      dummySignerDescriptors,
+    });
 
-    if (simJson.minResourceFee) {
-      estimatedFeeStroops = String(simJson.minResourceFee);
-    }
-
-    try {
-      envelopeBytes = tx.toXDR().length;
-    } catch {
-      envelopeBytes = 0;
-    }
-
-    const result = {
-      success: simSuccess,
-      cpuInstructions,
-      readBytes,
-      writeBytes,
-      estimatedFeeStroops,
-      envelopeBytes,
-      vaultError,
+    const simResult = {
+      success: result.success,
+      cpuInstructions: result.metrics?.cpuInstructions ?? 0,
+      readBytes: result.metrics?.readBytes ?? 0,
+      writeBytes: result.metrics?.writeBytes ?? 0,
+      estimatedFeeStroops: result.metrics?.estimatedFeeStroops ?? "0",
+      envelopeBytes: result.metrics?.envelopeBytes ?? 0,
+      vaultError: result.vaultError,
       signaturesCollected: sigs.length,
     };
 
-    await updateProposalSimulation(proposalId, result);
+    await updateProposalSimulation(proposalId, simResult);
 
     return NextResponse.json({
       proposalId,
-      simulation: result,
+      simulation: simResult,
+      assembledTxXdr: result.assembledTxXdr,
     });
   } catch (err) {
     return NextResponse.json(
