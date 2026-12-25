@@ -8,6 +8,7 @@ import {
   Send,
   Loader2,
   Copy,
+  ExternalLink,
 } from "lucide-react";
 import { useWallet } from "@/components/wallet/WalletProvider";
 import type { Proposal, PartialSignature } from "@/lib/db/schema";
@@ -18,8 +19,10 @@ import {
   computeMlDsaKeyHash,
   signMlDsa,
   encodeMlDsaSignatureData,
+  resolveVerifierContext,
+  DEFAULT_VERIFIER_CONTEXT,
 } from "@latticekeep/sdk";
-import { STELLAR_NETWORK_PASSPHRASE } from "@/lib/config";
+import { STELLAR_NETWORK_PASSPHRASE, VERIFIER_CONTRACT_ID } from "@/lib/config";
 import { getRpcServer } from "@/lib/stellar";
 import { TransactionBuilder, Account } from "@stellar/stellar-sdk";
 
@@ -59,6 +62,7 @@ export function ProposalActionsPanel({
   const [cliPayloadHex, setCliPayloadHex] = useState<string | null>(null);
   const [offlineJsonInput, setOfflineJsonInput] = useState("");
   const [importingOffline, setImportingOffline] = useState(false);
+  const [submittedHash, setSubmittedHash] = useState<string | null>(null);
 
   async function postSignature(signerIdHex: string, signerKind: number, sigDataBase64: string, signedVia: string) {
     const res = await fetch(`/api/proposals/${proposal.id}/signatures`, {
@@ -101,12 +105,22 @@ export function ProposalActionsPanel({
     setSigningMlDsa(true);
     setError(null);
     try {
+      let context = DEFAULT_VERIFIER_CONTEXT;
+      try {
+        const server = getRpcServer();
+        const accountInfo = await server.getAccount(wallet.publicKey!);
+        const sourceAccount = new Account(wallet.publicKey!, accountInfo.sequenceNumber());
+        context = await resolveVerifierContext(server, STELLAR_NETWORK_PASSPHRASE, VERIFIER_CONTRACT_ID, sourceAccount);
+      } catch {
+        // fall back to default context
+      }
+
       const payloadHash = Uint8Array.from(Buffer.from(proposal.payloadHashHex, "hex"));
       const sigBytes = signMlDsa(kp.level, kp.secretKey, payloadHash, {
-        context: "latticekeep-mldsa-v1",
+        context,
       });
       const valid = verifyMlDsa(kp.level, kp.publicKey, payloadHash, sigBytes, {
-        context: "latticekeep-mldsa-v1",
+        context,
       });
       if (!valid) throw new Error("ML-DSA signature verification failed locally");
       const sigData = encodeMlDsaSignatureData(kp.publicKey, sigBytes);
@@ -129,7 +143,23 @@ export function ProposalActionsPanel({
     setImportingOffline(true);
     setError(null);
     try {
-      const parsed = JSON.parse(offlineJsonInput);
+      const parsed = JSON.parse(offlineJsonInput) as {
+        signerIdHex: string;
+        signerKind: number;
+        sigDataBase64: string;
+        publicKeyHex?: string;
+        signatureHex?: string;
+      };
+
+      if (parsed.publicKeyHex && parsed.signatureHex) {
+        const pk = Uint8Array.from(Buffer.from(parsed.publicKeyHex, "hex"));
+        const sig = Uint8Array.from(Buffer.from(parsed.signatureHex, "hex"));
+        const payloadHash = Uint8Array.from(Buffer.from(proposal.payloadHashHex, "hex"));
+        const level = parsed.signerKind === 1 ? "ML-DSA-44" : parsed.signerKind === 2 ? "ML-DSA-65" : "ML-DSA-87";
+        const valid = verifyMlDsa(level as "ML-DSA-44" | "ML-DSA-65" | "ML-DSA-87", pk, payloadHash, sig);
+        if (!valid) throw new Error("Offline ML-DSA signature failed local verification");
+      }
+
       await postSignature(
         parsed.signerIdHex,
         parsed.signerKind,
@@ -169,27 +199,38 @@ export function ProposalActionsPanel({
     setSubmitting(true);
     setError(null);
     try {
-      const server = getRpcServer();
-
-      const accountInfo = await server.getAccount(wallet.publicKey);
-      const sourceAccount = new Account(wallet.publicKey, accountInfo.sequenceNumber());
-
-      const txBuilder = new TransactionBuilder(sourceAccount, {
-        fee: "10000000",
-        networkPassphrase: STELLAR_NETWORK_PASSPHRASE,
+      const simRes = await fetch(`/api/proposals/${proposal.id}/simulate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ useDummyPass: false }),
       });
-      txBuilder.setTimeout(300);
+      const simData = await simRes.json();
 
-      const tx = txBuilder.build();
-      const txXdr = tx.toXDR();
-      const signedXdr = await wallet.adapter.signTransaction(txXdr, STELLAR_NETWORK_PASSPHRASE);
+      if (!simRes.ok || !simData.simulation?.success) {
+        const simResult = simData.simulation as SimulationResult | undefined;
+        if (simResult) onSimulated(simResult);
+        throw new Error(
+          simResult?.vaultError
+            ? `Simulation failed: ${simResult.vaultError.name} (${simResult.vaultError.code})`
+            : simData.error ?? "Simulation failed",
+        );
+      }
 
-      const { TransactionBuilder: TxBuilder } = await import("@stellar/stellar-sdk");
-      const signedTx = TxBuilder.fromXDR(signedXdr, STELLAR_NETWORK_PASSPHRASE);
+      onSimulated(simData.simulation);
+
+      const assembledTxXdr = simData.assembledTxXdr as string;
+      if (!assembledTxXdr) {
+        throw new Error("No assembled transaction from simulation");
+      }
+
+      const signedXdr = await wallet.adapter.signTransaction(assembledTxXdr, STELLAR_NETWORK_PASSPHRASE);
+
+      const server = getRpcServer();
+      const signedTx = TransactionBuilder.fromXDR(signedXdr, STELLAR_NETWORK_PASSPHRASE);
       const response = await server.sendTransaction(signedTx);
 
       if (response.status === "ERROR") {
-        throw new Error("Transaction submission failed");
+        throw new Error("Transaction submission rejected by RPC");
       }
 
       let txResult = await server.getTransaction(response.hash);
@@ -201,11 +242,23 @@ export function ProposalActionsPanel({
       }
 
       if (txResult.status !== "SUCCESS") {
-        throw new Error(`Transaction status: ${txResult.status}`);
+        await fetch(`/api/proposals/${proposal.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status: "failed" }),
+        }).catch(() => {});
+        throw new Error(`Transaction failed: ${txResult.status}`);
       }
 
-      const vaultId = proposal.vaultId;
-      await fetch(`/api/vaults/${vaultId}/sync`, { method: "POST" }).catch(() => {});
+      await fetch(`/api/proposals/${proposal.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "submitted", txHash: response.hash }),
+      }).catch(() => {});
+
+      await fetch(`/api/vaults/${proposal.vaultId}/sync`, { method: "POST" }).catch(() => {});
+
+      setSubmittedHash(response.hash);
       onSubmitted(response.hash);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Submission failed");
@@ -261,6 +314,20 @@ export function ProposalActionsPanel({
           Submit On-Chain
         </button>
       </div>
+
+      {submittedHash && (
+        <div className="flex items-center gap-2 rounded-md border border-lattice-success/30 bg-lattice-success/5 p-2">
+          <a
+            href={`https://stellar.expert/explorer/testnet/tx/${submittedHash}`}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="flex items-center gap-1 text-xs text-lattice-accent hover:underline"
+          >
+            View on StellarExpert <ExternalLink className="h-3 w-3" />
+          </a>
+          <span className="font-mono text-xs text-lattice-muted">{submittedHash.slice(0, 16)}...</span>
+        </div>
+      )}
 
       {cliPayloadHex && (
         <div className="rounded-md border border-lattice-border bg-lattice-dark p-3">
