@@ -41,7 +41,7 @@ export default function DashboardPage() {
         <h2 className="text-lg font-medium text-white">Getting Started</h2>
         <p className="mt-2 text-sm text-lattice-muted">
           Register an existing vault or deploy a new one to begin managing your
-          post-quantum smart account. All operations are testnet-only.
+          post-quantum smart account.
         </p>
       </div>
     </div>

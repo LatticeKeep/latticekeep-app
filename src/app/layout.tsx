@@ -6,7 +6,7 @@ import { WalletProvider } from "@/components/wallet/WalletProvider";
 export const metadata: Metadata = {
   title: "LatticeKeep — Hybrid Post-Quantum Treasury",
   description:
-    "Post-quantum multisig vault dashboard for Stellar Protocol 30. TESTNET ONLY — Unaudited v0.1.0.",
+    "Post-quantum multisig vault dashboard for Stellar Protocol 30.",
 };
 
 export default function RootLayout({

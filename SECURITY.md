@@ -23,9 +23,9 @@ We will acknowledge receipt within 48 hours and aim to provide a fix within 7 da
 
 ## Security Considerations
 
-### Testnet Only
+### Deployment and Audit Status
 
-LatticeKeep v0.1.x is designed exclusively for the Stellar Testnet. It has not been audited for mainnet use. Do not use it with real funds.
+LatticeKeep v0.1.x is currently deployed on the Stellar Testnet (Protocol 30 / CAP-87). The application, SDK, and contracts have not undergone a third-party security audit.
 
 ### Key Management
 
@@ -61,5 +61,5 @@ Key security-relevant dependencies:
 
 - `@stellar/stellar-sdk` v17 - Official Stellar SDK
 - `@stellar/freighter-api` - Freighter wallet integration
-- `@noble/post-quantum` - ML-DSA implementation (experimental, unaudited)
+- `@noble/post-quantum` - ML-DSA implementation (not constant-time, not independently audited)
 - `@latticekeep/sdk` - Custom SDK wrapping Soroban contract interactions

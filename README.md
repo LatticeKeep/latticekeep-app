@@ -1,7 +1,5 @@
 # LatticeKeep App
 
-> **TESTNET ONLY | UNAUDITED | NO REAL FUNDS**
-
 [![CI](https://github.com/LatticeKeep/latticekeep-app/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/LatticeKeep/latticekeep-app/actions/workflows/ci.yml)
 [![Deploy](https://github.com/LatticeKeep/latticekeep-app/actions/workflows/deploy-vercel.yml/badge.svg?branch=main)](https://github.com/LatticeKeep/latticekeep-app/actions/workflows/deploy-vercel.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -166,12 +164,7 @@ npm run typecheck && npm run lint && npm test && npm run build
 
 ## Security
 
-See [SECURITY.md](SECURITY.md). Key points:
-
-- **Unaudited** — do not use with real funds
-- **`@noble/post-quantum`** — JavaScript ML-DSA, not constant-time, not independently audited
-- **No HSM support** — ML-DSA keys are in-browser memory; encrypted keystore protects at rest only
-- **Testnet default** — all configuration points to Stellar Testnet
+See [SECURITY.md](SECURITY.md) for the security policy, threat model, and vulnerability reporting.
 
 ## Contributing
 
