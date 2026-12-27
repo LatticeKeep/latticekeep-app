@@ -1,33 +1,98 @@
-# LatticeKeep
+# LatticeKeep App
 
-Post-quantum multi-signature vault manager for Stellar, implementing CAP-87 hybrid authentication with Ed25519 and ML-DSA signatures.
+> **TESTNET ONLY | UNAUDITED | NO REAL FUNDS**
 
-## Overview
+[![CI](https://github.com/LatticeKeep/latticekeep-app/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/LatticeKeep/latticekeep-app/actions/workflows/ci.yml)
+[![Deploy](https://github.com/LatticeKeep/latticekeep-app/actions/workflows/deploy-vercel.yml/badge.svg?branch=main)](https://github.com/LatticeKeep/latticekeep-app/actions/workflows/deploy-vercel.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-LatticeKeep is a Next.js application that provides a web interface for managing Stellar smart wallets (vaults) protected by hybrid post-quantum cryptography. It combines classical Ed25519 signatures with lattice-based ML-DSA signatures to provide quantum-resistant security for on-chain assets.
+Post-quantum multi-signature vault manager for Stellar Protocol 30 (CAP-87). Web dashboard for deploying, managing, and monitoring hybrid Ed25519 + ML-DSA smart accounts on Soroban.
 
-### Key Features
+**[Live App](https://latticekeep-app-gamma.vercel.app)** · **[Docs Portal](https://latticekeep.github.io/)** · **[SDK Reference](https://latticekeep.github.io/latticekeep-sdk/)** · **[Contracts Repo](https://github.com/LatticeKeep/latticekeep-contracts)** · **[SDK Repo](https://github.com/LatticeKeep/latticekeep-sdk)**
 
-- **Hybrid Authentication** -- Ed25519 + ML-DSA multi-signature vaults via CAP-87
-- **Interactive Flow Visualizer** -- SVG-based 3-zone protocol diagram with Explorer, Live Trace, and Scenario Stepper modes
-- **Wallet Integration** -- Freighter browser extension and demo keypair support
-- **ML-DSA Key Management** -- In-browser generation of ML-DSA-44/65/87 keypairs with encrypted keystore export/import
-- **Proposal Lifecycle** -- Create, sign (Ed25519 + ML-DSA), simulate (two-pass), and submit proposals on-chain
-- **Live On-Chain State** -- Real-time signers, policies, spend usage, timelock, and recovery views from Soroban RPC
-- **Event Indexing** -- Background sync of contract events with RPC retention window handling
-- **Spending Policies** -- Per-asset limits, time windows, and address allowlists
+---
+
+## Architecture
+
+```mermaid
+graph TD
+    subgraph "Browser"
+        F[Freighter Wallet — Ed25519]
+        K[ML-DSA Key Manager — in-browser lattice keys]
+        VIS["VaultFlowVisualizer — 3-zone SVG"]
+    end
+    subgraph "Next.js App (this repo)"
+        PAGES[Dashboard Pages]
+        API[API Routes]
+        DB[(Neon Postgres + Drizzle)]
+    end
+    subgraph "Stellar Testnet"
+        RPC[Soroban RPC]
+        HV[hybrid-vault Contract]
+        MV[mldsa-verifier Contract]
+    end
+
+    F --> PAGES
+    K --> PAGES
+    PAGES --> API
+    API --> DB
+    API -->|simulateTransaction| RPC
+    RPC --> HV
+    HV -->|"cross-contract verify()"| MV
+```
+
+## Features
+
+- **Interactive Flow Visualizer** (`<VaultFlowVisualizer/>`) — SVG-based 3-zone protocol diagram with Explorer, Live Trace, and Scenario Stepper modes
+- **Vault Deployer** — Deploy new hybrid vaults with configurable signers, auth modes, and spending policies
+- **Proposal Composer** — Create, sign (Ed25519 + ML-DSA), simulate (two-pass), and submit governance proposals on-chain
+- **Two-Pass Simulator** — Accurate fee estimation including ML-DSA `__check_auth` CPU cost
+- **Timelocked Governance** — Proposal lifecycle with timelock enforcement and grace periods
+- **Live On-Chain State** — Real-time signers, policies, spend usage, timelock, and recovery views from Soroban RPC
+- **Event Indexer** — Background sync of Soroban contract events with RPC retention window handling
+- **Spending Policies** — Per-asset limits, time windows, and address allowlists
+- **Wallet Integration** — Freighter browser extension and demo keypair support
+- **ML-DSA Key Management** — In-browser generation of ML-DSA-44/65/87 keypairs with encrypted keystore export/import
 
 ## Tech Stack
 
-- **Framework**: Next.js 15 (App Router)
-- **Language**: TypeScript (strict, noUncheckedIndexedAccess)
-- **Blockchain**: Stellar Soroban (Testnet)
-- **SDK**: `@latticekeep/sdk` -- custom SDK for vault and verifier contract interactions
-- **Crypto**: `@noble/post-quantum` (ML-DSA), `@stellar/stellar-sdk` v17 (Ed25519)
-- **Database**: PostgreSQL via Neon serverless + Drizzle ORM
-- **Styling**: Tailwind CSS with custom lattice-* theme
-- **Testing**: Vitest
-- **CI/CD**: GitHub Actions + Vercel
+| Layer | Technology |
+|-------|-----------|
+| Framework | Next.js 15 (App Router) |
+| Language | TypeScript (strict, `noUncheckedIndexedAccess`) |
+| Blockchain | Stellar Soroban (Testnet, Protocol 30) |
+| SDK | `@latticekeep/sdk` |
+| Crypto | `@noble/post-quantum` (ML-DSA), `@stellar/stellar-sdk` v17 (Ed25519) |
+| Database | PostgreSQL via Neon serverless + Drizzle ORM |
+| Styling | Tailwind CSS with custom `lattice-*` theme |
+| Testing | Vitest (72 tests) |
+| CI/CD | GitHub Actions + Vercel |
+
+## API Routes
+
+| Route | Method | Description |
+|-------|--------|------------|
+| `/api/health` | GET | Health check (DB connectivity, config status) |
+| `/api/vaults` | GET, POST | List vaults / register new vault |
+| `/api/vaults/[id]` | GET | Vault details with on-chain state |
+| `/api/vaults/[id]/sync` | POST | Trigger event indexing for a vault |
+| `/api/vaults/[id]/events` | GET | Indexed contract events |
+| `/api/vaults/[id]/proposals` | GET | Proposals for a vault |
+| `/api/proposals/[id]` | GET, PATCH | Proposal details / update status |
+| `/api/proposals/[id]/signatures` | POST | Submit partial signature |
+| `/api/proposals/[id]/simulate` | POST | Two-pass simulation with real auth |
+| `/api/cron/sync` | POST | Cron-triggered event sync (requires `CRON_SECRET`) |
+
+## Database Schema (Drizzle + Neon Postgres)
+
+| Table | Key Columns |
+|-------|------------|
+| `vaults` | `contract_id` (PK), `label`, `verifier_id`, `network`, `last_indexed_ledger` |
+| `proposals` | `id` (UUID), `vault_id` (FK), `action`, `status`, `submitted_tx_hash` |
+| `partial_signatures` | `id` (UUID), `proposal_id` (FK), `signer_id`, `kind`, `signature` |
+| `indexed_events` | `id` (UUID), `vault_id` (FK), `ledger`, `event_type`, `data` |
+
+---
 
 ## Quick Start
 
@@ -38,55 +103,38 @@ npm install
 # Copy environment template
 cp .env.example .env.local
 
-# Configure your environment variables:
-# - DATABASE_URL (Neon PostgreSQL)
-# - STELLAR_RPC_URL (defaults to Testnet)
+# Configure your environment variables (see below)
+
+# Push database schema
+npx drizzle-kit push
 
 # Start development server
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) to see the application.
+Open [http://localhost:3000](http://localhost:3000).
 
-## Architecture
+## Environment Variables
 
-```
-Browser
-  |
-  +-- Freighter Wallet (Ed25519 signing)
-  +-- ML-DSA Key Manager (in-memory lattice keys)
-  |
-  +-- Next.js App
-        |
-        +-- /dashboard/deploy    -- Deploy new vaults
-        +-- /dashboard/vaults    -- List and manage vaults
-        +-- /dashboard/vaults/[id]  -- Vault detail with on-chain tabs
-        +-- /dashboard/proposals/[id] -- Proposal signing and submission
-        |
-        +-- /api/health          -- Health check
-        +-- /api/vaults          -- Vault CRUD
-        +-- /api/vaults/[id]/sync -- Event indexing trigger
-        +-- /api/proposals/[id]/simulate -- Two-pass simulation
-        |
-        +-- Soroban RPC (Testnet)
-              |
-              +-- Vault Contract (WASM)
-              +-- ML-DSA Verifier Contract
-```
+Reference `.env.example` for the full template:
 
-### Three-Zone Protocol Flow
-
-1. **Client Zone** -- Key generation, transaction building, Ed25519 and ML-DSA signing
-2. **Soroban Zone** -- Contract execution, auth entry validation, state changes
-3. **Verification Zone** -- ML-DSA signature verification via dedicated verifier contract
+| Variable | Required | Description |
+|----------|----------|------------|
+| `NEXT_PUBLIC_STELLAR_RPC_URL` | No | Soroban RPC (default: `https://soroban-testnet.stellar.org`) |
+| `NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE` | No | Network passphrase (default: `Test SDF Network ; September 2015`) |
+| `NEXT_PUBLIC_VERIFIER_CONTRACT_ID` | No | Deployed `mldsa-verifier` contract |
+| `NEXT_PUBLIC_VAULT_WASM_HASH` | No | `hybrid-vault` Wasm hash for deployer |
+| `NEXT_PUBLIC_MLDSA_CONTEXT` | No | FIPS 204 context string (default: `latticekeep-mldsa-v1`) |
+| `DATABASE_URL` | Yes | Neon Postgres connection string |
+| `CRON_SECRET` | Yes | Secret for `/api/cron/sync` endpoint |
 
 ## Development
 
 ```bash
-npm run dev        # Development server
-npm run typecheck  # TypeScript checking
+npm run dev        # Development server (port 3000)
+npm run typecheck  # TypeScript strict checking
 npm run lint       # ESLint
-npm test           # Unit tests
+npm test           # 72 tests (Vitest)
 npm run build      # Production build
 ```
 
@@ -96,18 +144,39 @@ All four checks must pass before committing:
 npm run typecheck && npm run lint && npm test && npm run build
 ```
 
-## Testnet Notice
+## Deployment ($0 Vercel Hobby + Neon Free Tier)
 
-This application is designed for the Stellar Testnet only. It has not been audited for production use. Do not use it with real funds. The ML-DSA implementation via `@noble/post-quantum` is experimental.
+1. Create a [Neon](https://neon.tech) database (free tier)
+2. Import the repo on [Vercel](https://vercel.com) (Hobby plan, $0)
+3. Set environment variables in Vercel dashboard (see table above)
+4. Vercel builds and deploys on push to `main`
+5. Set up a Vercel Cron to call `/api/cron/sync` for event indexing
 
-## License
+## Dashboard Pages
 
-See [LICENSE](./LICENSE) for details.
+| Path | Description |
+|------|------------|
+| `/` | Landing page with protocol overview |
+| `/dashboard/deploy` | Deploy new hybrid vaults |
+| `/dashboard/vaults` | List and manage registered vaults |
+| `/dashboard/vaults/[id]` | Vault detail with signers, policies, spend usage, proposals, events |
+| `/dashboard/proposals/[id]` | Proposal signing, simulation, and submission |
+
+---
 
 ## Security
 
-See [SECURITY.md](./SECURITY.md) for the security policy and vulnerability reporting.
+See [SECURITY.md](SECURITY.md). Key points:
+
+- **Unaudited** — do not use with real funds
+- **`@noble/post-quantum`** — JavaScript ML-DSA, not constant-time, not independently audited
+- **No HSM support** — ML-DSA keys are in-browser memory; encrypted keystore protects at rest only
+- **Testnet default** — all configuration points to Stellar Testnet
 
 ## Contributing
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md) for development setup and guidelines.
+See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+MIT
