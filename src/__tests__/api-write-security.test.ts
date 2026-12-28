@@ -1259,7 +1259,7 @@ describe("proposal PATCH rate limiting", () => {
   });
 });
 
-// ─── Signature route: crypto-first, dedup, rate limit ───────────────
+// ─── Signature route: abuse gate, crypto-first, dedup, per-signer rate limit ──
 
 describe("signature POST route security", () => {
   beforeEach(() => {
@@ -1268,20 +1268,85 @@ describe("signature POST route security", () => {
     mockCheckRateLimit.mockResolvedValue({ allowed: true, retryAfterSeconds: 0 });
   });
 
-  async function callSignaturePost(proposalId: string, body: unknown) {
+  async function callSignaturePost(
+    proposalId: string,
+    body: unknown,
+    opts?: { realIp?: string },
+  ) {
     const { POST } = await import(
       "@/app/api/proposals/[proposalId]/signatures/route"
     );
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+    };
+    if (opts?.realIp) {
+      headers["x-real-ip"] = opts.realIp;
+    }
     const request = new Request(
       `http://localhost/api/proposals/${proposalId}/signatures`,
       {
         method: "POST",
         body: JSON.stringify(body),
-        headers: { "content-type": "application/json" },
+        headers,
       },
     );
     return POST(request, { params: Promise.resolve({ proposalId }) });
   }
+
+  it("applies abuse gate rate limit by IP before body parsing", async () => {
+    mockGetProposal.mockResolvedValue({
+      id: "test-id",
+      vaultId: TEST_CONTRACT_ID,
+      status: "collecting",
+      payloadHashHex: PAYLOAD_HASH_HEX,
+      payloadJson: { feePayerPublicKey: Keypair.random().publicKey() },
+    });
+    // First call to checkRateLimit (abuse gate) rejects
+    mockCheckRateLimit.mockResolvedValueOnce({ allowed: false, retryAfterSeconds: 1 });
+
+    const res = await callSignaturePost(
+      "test-id",
+      { signerIdHex: "aa".repeat(32), signerKind: 0, sigDataBase64: "AAAA", signedVia: "freighter" },
+      { realIp: "1.2.3.4" },
+    );
+    expect(res.status).toBe(429);
+    expect(mockCheckRateLimit).toHaveBeenCalledWith(
+      "signature-abuse-gate",
+      "1.2.3.4",
+      2,
+    );
+    expect(mockGetRpcServer).not.toHaveBeenCalled();
+  });
+
+  it("uses 'unknown' when x-real-ip is missing", async () => {
+    mockGetProposal.mockResolvedValue({
+      id: "test-id",
+      vaultId: TEST_CONTRACT_ID,
+      status: "collecting",
+      payloadHashHex: PAYLOAD_HASH_HEX,
+      payloadJson: { feePayerPublicKey: Keypair.random().publicKey() },
+    });
+    // abuse gate allows, signer rate limit rejects
+    mockCheckRateLimit
+      .mockResolvedValueOnce({ allowed: true, retryAfterSeconds: 0 })
+      .mockResolvedValueOnce({ allowed: false, retryAfterSeconds: 2 });
+
+    const kp = generateEd25519Keypair();
+    const sig = signEd25519(kp, PAYLOAD_HASH);
+
+    await callSignaturePost("test-id", {
+      signerIdHex: toHex(kp.rawPublicKey()),
+      signerKind: SignerKind.Ed25519,
+      sigDataBase64: toBase64(sig),
+      signedVia: "freighter",
+    });
+    // Abuse gate was called with "unknown" (no x-real-ip)
+    expect(mockCheckRateLimit).toHaveBeenCalledWith(
+      "signature-abuse-gate",
+      "unknown",
+      2,
+    );
+  });
 
   it("rejects invalid signature before RPC lookup", async () => {
     const kp = generateEd25519Keypair();
@@ -1332,7 +1397,7 @@ describe("signature POST route security", () => {
     expect(mockGetRpcServer).not.toHaveBeenCalled();
   });
 
-  it("returns 429 when rate-limited", async () => {
+  it("uses per-signer rate limit key (proposalId:signerIdHex)", async () => {
     const kp = generateEd25519Keypair();
     const signerIdHex = toHex(kp.rawPublicKey());
     const sig = signEd25519(kp, PAYLOAD_HASH);
@@ -1344,7 +1409,10 @@ describe("signature POST route security", () => {
       payloadHashHex: PAYLOAD_HASH_HEX,
       payloadJson: { feePayerPublicKey: Keypair.random().publicKey() },
     });
-    mockCheckRateLimit.mockResolvedValue({ allowed: false, retryAfterSeconds: 2 });
+    // abuse gate allows, signer rate limit rejects
+    mockCheckRateLimit
+      .mockResolvedValueOnce({ allowed: true, retryAfterSeconds: 0 })
+      .mockResolvedValueOnce({ allowed: false, retryAfterSeconds: 2 });
 
     const res = await callSignaturePost("test-id", {
       signerIdHex,
@@ -1353,7 +1421,97 @@ describe("signature POST route security", () => {
       signedVia: "freighter",
     });
     expect(res.status).toBe(429);
+    // Second rate limit call should use composite key
+    expect(mockCheckRateLimit).toHaveBeenCalledWith(
+      "signature-signer-verify",
+      `test-id:${signerIdHex}`,
+      3,
+    );
     expect(mockGetRpcServer).not.toHaveBeenCalled();
+  });
+
+  it("different signers on same proposal are not cross-throttled", async () => {
+    const kpA = generateEd25519Keypair();
+    const kpB = generateEd25519Keypair();
+    const sigA = signEd25519(kpA, PAYLOAD_HASH);
+    const sigB = signEd25519(kpB, PAYLOAD_HASH);
+    const feePayerKp = Keypair.random();
+
+    const proposalBase = {
+      id: "test-id",
+      vaultId: TEST_CONTRACT_ID,
+      status: "collecting" as const,
+      payloadHashHex: PAYLOAD_HASH_HEX,
+      payloadJson: { feePayerPublicKey: feePayerKp.publicKey() },
+    };
+
+    // Both rate limit calls allow
+    mockCheckRateLimit.mockResolvedValue({ allowed: true, retryAfterSeconds: 0 });
+
+    // Signer A
+    mockGetProposal.mockResolvedValue(proposalBase);
+    mockListSignatures.mockResolvedValue([]);
+    mockGetRpcServer.mockReturnValue({
+      getAccount: () => Promise.resolve({ sequenceNumber: () => "100" }),
+    });
+    vi.mocked(
+      (await import("@/lib/stellar")).getVaultClient,
+    ).mockReturnValue({
+      listSigners: () =>
+        Promise.resolve([
+          { id: kpA.rawPublicKey(), kind: SignerKind.Ed25519 },
+          { id: kpB.rawPublicKey(), kind: SignerKind.Ed25519 },
+        ]),
+    } as never);
+    mockInsertSignature.mockResolvedValue([
+      { id: "sig-a", proposalId: "test-id", signerIdHex: toHex(kpA.rawPublicKey()), signerKind: 0, signedVia: "freighter", createdAt: new Date() },
+    ]);
+
+    const resA = await callSignaturePost("test-id", {
+      signerIdHex: toHex(kpA.rawPublicKey()),
+      signerKind: SignerKind.Ed25519,
+      sigDataBase64: toBase64(sigA),
+      signedVia: "freighter",
+    }, { realIp: "1.2.3.4" });
+    expect(resA.status).toBe(201);
+
+    // Signer B — immediately after A
+    vi.clearAllMocks();
+    mockCheckRateLimit.mockResolvedValue({ allowed: true, retryAfterSeconds: 0 });
+    mockGetProposal.mockResolvedValue(proposalBase);
+    mockListSignatures.mockResolvedValue([
+      { signerIdHex: toHex(kpA.rawPublicKey()), signerKind: 0 },
+    ]);
+    mockGetRpcServer.mockReturnValue({
+      getAccount: () => Promise.resolve({ sequenceNumber: () => "100" }),
+    });
+    vi.mocked(
+      (await import("@/lib/stellar")).getVaultClient,
+    ).mockReturnValue({
+      listSigners: () =>
+        Promise.resolve([
+          { id: kpA.rawPublicKey(), kind: SignerKind.Ed25519 },
+          { id: kpB.rawPublicKey(), kind: SignerKind.Ed25519 },
+        ]),
+    } as never);
+    mockInsertSignature.mockResolvedValue([
+      { id: "sig-b", proposalId: "test-id", signerIdHex: toHex(kpB.rawPublicKey()), signerKind: 0, signedVia: "freighter", createdAt: new Date() },
+    ]);
+
+    const resB = await callSignaturePost("test-id", {
+      signerIdHex: toHex(kpB.rawPublicKey()),
+      signerKind: SignerKind.Ed25519,
+      sigDataBase64: toBase64(sigB),
+      signedVia: "freighter",
+    }, { realIp: "5.6.7.8" });
+    expect(resB.status).toBe(201);
+
+    // Verify different rate limit keys were used for signer-verify
+    const signerVerifyCalls = mockCheckRateLimit.mock.calls.filter(
+      (c: unknown[]) => c[0] === "signature-signer-verify",
+    );
+    expect(signerVerifyCalls.length).toBe(1);
+    expect(signerVerifyCalls[0]![1]).toBe(`test-id:${toHex(kpB.rawPublicKey())}`);
   });
 
   it("accepts valid signature from registered signer", async () => {

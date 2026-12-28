@@ -36,6 +36,26 @@ function isMainnetRpcUrl(url: string): boolean {
   }
 }
 
+function validateRpcUrlScheme(url: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error(
+      `Invalid RPC URL "${url}" — cannot parse as a URL`,
+    );
+  }
+  const isLocal =
+    parsed.hostname === "localhost" ||
+    parsed.hostname === "127.0.0.1" ||
+    parsed.hostname === "::1";
+  if (!isLocal && parsed.protocol !== "https:") {
+    throw new Error(
+      `RPC URL "${url}" must use HTTPS for remote endpoints`,
+    );
+  }
+}
+
 let cachedServer: rpc.Server | null = null;
 
 export function getRpcServer(): rpc.Server {
@@ -57,6 +77,7 @@ export function getRpcServer(): rpc.Server {
           "only Testnet RPC endpoints are supported",
       );
     }
+    validateRpcUrlScheme(STELLAR_RPC_URL);
     cachedServer = createRpcServer({
       rpcUrl: STELLAR_RPC_URL,
       networkPassphrase: STELLAR_NETWORK_PASSPHRASE,
@@ -64,6 +85,34 @@ export function getRpcServer(): rpc.Server {
     });
   }
   return cachedServer;
+}
+
+let networkVerified = false;
+
+export async function verifyRpcNetwork(): Promise<void> {
+  if (networkVerified) return;
+  const server = getRpcServer();
+  let response: { passphrase?: string };
+  try {
+    response = await server.getNetwork();
+  } catch {
+    throw new Error(
+      "Failed to verify RPC endpoint network identity — getNetwork() call failed",
+    );
+  }
+  if (response.passphrase !== TESTNET_NETWORK_PASSPHRASE) {
+    cachedServer = null;
+    throw new Error(
+      `RPC endpoint reports network "${response.passphrase}" but expected ` +
+        `"${TESTNET_NETWORK_PASSPHRASE}" — refusing to operate on a non-Testnet endpoint`,
+    );
+  }
+  networkVerified = true;
+}
+
+export function _resetCachedServer(): void {
+  cachedServer = null;
+  networkVerified = false;
 }
 
 export function getVerifierClient(): MlDsaVerifierClient {

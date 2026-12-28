@@ -11,6 +11,7 @@ import { verifySubmittedSignature } from "@/lib/signature-verify";
 import { getVaultClient, getRpcServer } from "@/lib/stellar";
 import { Account } from "@stellar/stellar-sdk";
 import { parseBody } from "@/lib/request-guard";
+import { getRequesterIp } from "@/lib/requester-ip";
 
 export async function GET(
   _request: Request,
@@ -71,6 +72,24 @@ export async function POST(
     );
   }
 
+  // Abuse gate: rate-limit by requester IP before any expensive work.
+  // x-real-ip is set by Vercel and cannot be spoofed by the client.
+  const requesterIp = getRequesterIp(request);
+  const abuseCheck = await checkRateLimit(
+    "signature-abuse-gate",
+    requesterIp,
+    2,
+  );
+  if (!abuseCheck.allowed) {
+    return NextResponse.json(
+      {
+        error: "Too many requests",
+        retryAfter: abuseCheck.retryAfterSeconds,
+      },
+      { status: 429 },
+    );
+  }
+
   const bodyResult = await parseBody(request, addSignatureSchema);
   if (!bodyResult.ok) {
     return NextResponse.json(
@@ -107,10 +126,11 @@ export async function POST(
     );
   }
 
-  // Rate-limit RPC-intensive signer verification per proposal
+  // Rate-limit RPC-intensive signer lookup per proposal+signer to avoid
+  // cross-signer throttling while still protecting RPC calls.
   const rateCheck = await checkRateLimit(
     "signature-signer-verify",
-    proposalId,
+    `${proposalId}:${parsed.signerIdHex}`,
     3,
   );
   if (!rateCheck.allowed) {

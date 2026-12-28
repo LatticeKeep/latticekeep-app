@@ -42,9 +42,10 @@ graph TD
 ## Features
 
 - **Interactive Flow Visualizer** (`<VaultFlowVisualizer/>`) — SVG-based 3-zone protocol diagram with Explorer, Live Trace, and Scenario Stepper modes
-- **Vault Deployer** — Deploy new hybrid vaults with configurable signers, auth modes, and spending policies
-- **Proposal Composer** — Create, sign (Ed25519 + ML-DSA), simulate (two-pass), and submit governance proposals on-chain
-- **Two-Pass Simulator** — Accurate fee estimation including ML-DSA `__check_auth` CPU cost
+- **Vault Deployer** — Deploy new hybrid vaults with configurable signers, auth modes, and spending policies *(disabled pending authentication)*
+- **Proposal Composer** — Create governance proposals on-chain *(disabled pending authentication)*
+- **Proposal Signing** — Sign proposals with Ed25519 (via Freighter) or ML-DSA (browser-generated keys), with server-side cryptographic verification
+- **Two-Pass Simulator** — Accurate fee estimation including ML-DSA `__check_auth` CPU cost *(disabled pending authentication)*
 - **Timelocked Governance** — Proposal lifecycle with timelock enforcement and grace periods
 - **Live On-Chain State** — Real-time signers, policies, spend usage, timelock, and recovery views from Soroban RPC
 - **Event Indexer** — Background sync of Soroban contract events with RPC retention window handling
@@ -63,7 +64,7 @@ graph TD
 | Crypto | `@noble/post-quantum` (ML-DSA), `@stellar/stellar-sdk` v17 (Ed25519) |
 | Database | PostgreSQL via Neon serverless + Drizzle ORM |
 | Styling | Tailwind CSS with custom `lattice-*` theme |
-| Testing | Vitest (168 tests) |
+| Testing | Vitest (186 tests) |
 | CI/CD | GitHub Actions + Vercel |
 
 ## API Routes
@@ -83,9 +84,9 @@ graph TD
 | `/api/proposals/[id]/signatures` | GET | Active | List proposal signatures |
 | `/api/proposals/[id]/signatures` | POST | Active | Submit cryptographically verified signature (rate-limited) |
 | `/api/proposals/[id]/simulate` | POST | **Disabled** | Two-pass simulation — disabled pending authentication |
-| `/api/cron/sync` | POST | Active | Cron-triggered event sync (requires `CRON_SECRET`) |
+| `/api/cron/sync` | GET | Active | Cron-triggered event sync (requires `CRON_SECRET` Bearer token) |
 
-> **Note:** Four POST operations (vault registration, proposal creation, manual sync, simulation) are deliberately disabled because no general authentication or authorization system exists. These endpoints return 403. The dashboard UI may still display forms for these operations, but server errors are shown when submission is attempted. See [SECURITY.md](SECURITY.md) for details.
+> **Note:** Four POST operations (vault registration, proposal creation, manual sync, simulation) are deliberately disabled because no general authentication or authorization system exists. These endpoints return 403. The dashboard UI shows these operations as unavailable with an explanatory notice. See [SECURITY.md](SECURITY.md) for details.
 
 ## Database Schema (Drizzle + Neon Postgres)
 
@@ -138,7 +139,7 @@ Reference `.env.example` for the full template:
 npm run dev        # Development server (port 3000)
 npm run typecheck  # TypeScript strict checking
 npm run lint       # ESLint
-npm test           # 168 tests (Vitest)
+npm test           # 186 tests (Vitest)
 npm run build      # Production build
 ```
 

@@ -42,7 +42,7 @@ The following four POST operations are **deliberately disabled** because no gene
 
 These endpoints return an immediate 403 response without performing any database writes, RPC calls, or other side effects. They will remain disabled until a defensible authentication mechanism is implemented and verified.
 
-The dashboard UI may still display forms for these operations. Submission attempts will show the server's 403 error message.
+The dashboard UI shows these operations as unavailable with an explanatory notice indicating authentication is required.
 
 ### Key Management
 
@@ -77,7 +77,7 @@ CAP-87 hybrid post-quantum authentication is implemented at the contract level:
 
 ### API Security Controls (v0.1.x)
 
-**Signature verification** — Submitted partial signatures are cryptographically verified server-side before any RPC calls are made. The verification order is: (1) validate request body schema, (2) verify the signature cryptographically against the proposal's payload hash, (3) check for duplicate signatures in the database, (4) rate-limit the RPC-intensive signer lookup, (5) query the vault's on-chain signer list to confirm the signer is registered. Invalid signatures and duplicates are rejected without making any RPC calls. Signature data is redacted from GET responses.
+**Signature verification** — Submitted partial signatures are protected by a layered security pipeline: (1) abuse-gate rate limit by requester IP (`x-real-ip`, set by Vercel and not client-spoofable) before any expensive work, (2) validate request body schema, (3) verify the signature cryptographically against the proposal's payload hash, (4) check for duplicate signatures in the database, (5) per-proposal+signer rate limit on RPC-intensive signer lookups (keyed by `proposalId:signerIdHex` so different legitimate signers are not cross-throttled), (6) query the vault's on-chain signer list to confirm the signer is registered. Invalid signatures and duplicates are rejected without making any RPC calls. Signature data is redacted from GET responses.
 
 **Proposal transaction verification (fail closed)** — Transition to `submitted` or `failed` requires a valid txHash verified on-chain. The server fetches the transaction from Soroban RPC, requires the envelope to be present and parseable, verifies the envelope type (V1 and fee-bump supported; V0 and unknown types rejected), extracts the contract invocation, and compares it against the canonical operation built from the proposal's stored `kind` and `payloadJson` via `buildOperationFromProposal`. The contract address, function name, and arguments must match exactly. Missing envelopes, unparseable XDR, wrong contract, or mismatched invocations are all rejected — the verification never falls through to acceptance. Proposal PATCH requests are rate-limited per proposal (5s cooldown).
 
@@ -89,23 +89,24 @@ CAP-87 hybrid post-quantum authentication is implemented at the contract level:
 
 **Rate limiting** — RPC-intensive operations are protected by persistent Postgres-backed rate limiting using atomic upsert operations. Per-proposal cooldowns survive serverless cold starts and synchronize across instances. The rate limiter fails closed: database errors, unexpected empty results, and invalid response values all result in the request being rejected rather than allowed. Cooldown inputs are validated (must be finite positive numbers).
 
-| Operation | Resource key | Cooldown |
-|-----------|-------------|----------|
-| Proposal expiration check (GET) | `proposal-expiry-check` | 10s |
-| Proposal transaction verification (PATCH) | `proposal-tx-verify` | 5s |
-| Signature signer verification (POST) | `signature-signer-verify` | 3s |
+| Operation | Resource key | Identifier | Cooldown |
+|-----------|-------------|-----------|----------|
+| Signature abuse gate (POST) | `signature-abuse-gate` | Requester IP (`x-real-ip`) | 2s |
+| Proposal expiration check (GET) | `proposal-expiry-check` | Proposal ID | 10s |
+| Proposal transaction verification (PATCH) | `proposal-tx-verify` | Proposal ID | 5s |
+| Signature signer verification (POST) | `signature-signer-verify` | `proposalId:signerIdHex` | 3s |
 
-**Testnet enforcement** — The RPC server configuration validates both the network passphrase (must match the exact Stellar Testnet passphrase) and the RPC URL (known Mainnet endpoints and URLs containing "mainnet" in the hostname are rejected). The SDK's `createRpcServer` is called with `allowMainnet: false`.
+**Testnet enforcement** — The RPC server configuration validates: (1) the network passphrase must match the exact Stellar Testnet passphrase, (2) the RPC URL must not match known Mainnet endpoints or contain "mainnet" in the hostname, (3) remote RPC URLs must use HTTPS (localhost/127.0.0.1/::1 are exempt), (4) `verifyRpcNetwork()` calls the endpoint's `getNetwork()` method and confirms the reported passphrase matches the expected Testnet passphrase before permitting operations. The SDK's `createRpcServer` is called with `allowMainnet: false`.
 
 ### Known Limitations
 
 - **No authentication/authorization layer.** API routes are unauthenticated. There is no session management, no wallet-based challenge-response, and no way to verify caller identity. Four write operations (vault registration, proposal creation, manual sync, simulation) are disabled entirely because they cannot be authorized. Signature submission is the only self-authenticating write operation — it is limited to signatures independently verified against the stored proposal and on-chain signer registry.
 - **Rate limiting is Postgres-backed but not infinitely scalable.** The rate limit mechanism uses atomic `INSERT ... ON CONFLICT` queries against Neon Postgres. This is reliable across serverless instances but adds a DB round-trip per protected request. Under extreme load, the rate limit table could become a hot row. This is acceptable for Testnet usage.
-- **Rate limiter SQL not verified against real PostgreSQL.** The atomic upsert query is tested via mocked database responses. The exact SQL behaviour under concurrent transactions and row-level locking has not been validated against a real PostgreSQL instance.
+- **Rate limiter SQL verified against real PostgreSQL.** The atomic upsert query has been tested against a local PostgreSQL 16 instance using Docker. Sequential, delayed, and concurrent access patterns (10 simultaneous connections) confirmed correct behaviour: exactly one `was_updated = true` per cooldown window, proper `secs_remaining` calculation, and no double-admission under concurrent load.
 - **No signature replay protection across proposals.** A valid signature for one proposal's payload hash is rejected if submitted against a different proposal (different payload hash), but the system does not track consumed signatures.
-- **Testnet only.** The RPC server is initialized with `allowMainnet: false` and known Mainnet RPC URLs are rejected. However, a Testnet passphrase alone does not cryptographically prove that the configured RPC endpoint serves Testnet data. The URL-based restriction reduces misconfiguration risk but cannot guarantee endpoint authenticity. Never deploy against Mainnet without a full audit.
+- **Testnet only.** The RPC server is initialized with `allowMainnet: false`, known Mainnet RPC URLs are rejected, remote URLs must use HTTPS, and `verifyRpcNetwork()` confirms the endpoint's self-reported network passphrase via `getNetwork()`. This confirms the endpoint claims to serve Testnet but relies on the endpoint truthfully reporting its identity — a compromised or malicious RPC endpoint could lie. Never deploy against Mainnet without a full audit.
 - **No third-party audit.** All cryptographic verification, XDR parsing, and state management code is unaudited.
-- **Dashboard shows forms for disabled operations.** The dashboard UI still renders forms for vault registration, proposal creation, manual sync, and simulation. These forms submit to the server and receive 403 errors, which are displayed to the user. The forms are not removed because the UI error handling already works correctly.
+- **Dashboard shows disabled operations as unavailable.** The dashboard UI renders vault registration and proposal creation forms as disabled with an explanatory notice. Simulation and transaction submission buttons are visually disabled with "Unavailable" labels. Manual sync calls fail silently (the endpoint returns 403, which fire-and-forget callers discard).
 
 ### Dependencies
 
