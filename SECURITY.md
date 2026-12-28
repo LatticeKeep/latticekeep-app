@@ -57,6 +57,29 @@ LatticeKeep implements CAP-87 hybrid post-quantum authentication:
 - No private keys or passwords are stored
 - Only public identifiers, proposal metadata, and partial signatures (public data) are persisted
 
+### API Security Controls (v0.1.x)
+
+**Signature verification** — Submitted partial signatures are cryptographically verified server-side (Ed25519 and ML-DSA) against the proposal's payload hash and the vault's on-chain signer list before storage. Signature data is redacted from GET responses.
+
+**Proposal status transitions** — Server enforces a strict state machine (`collecting`→`submitted`|`expired`, `ready`→`submitted`|`expired`, `submitted`→`failed`). Transition to `submitted` requires a valid txHash verified on-chain (SUCCESS status + contract invocation matching the proposal's vault).
+
+**Vault registration** — On-chain contract existence is verified via `getConfig()` before a vault is recorded. Duplicate registrations are rejected.
+
+**Request protection** — All write endpoints validate request bodies with Zod schemas via a 64 KiB body-size guard.
+
+**Sync endpoint** — Per-vault rate limit (30s cooldown) and per-vault concurrency lock prevent abuse and duplicate work.
+
+**Simulation endpoint** — Validates request body, rejects simulation for proposals in terminal states (`submitted`/`failed`/`expired`), enforces per-proposal rate limit (5s cooldown). Note: simulation writes to the database (`lastSimJson` column) — this is intentional for caching, not a side-effect bug.
+
+### Known Limitations
+
+- **No authentication/authorization layer.** API routes are unauthenticated. Any caller who knows a proposal ID can add signatures, trigger simulations, or mark proposals. A future release should add wallet-based session auth.
+- **In-memory rate limits.** Sync and simulation rate limits use in-process `Map`/`Set` state. They reset on serverless cold starts and do not synchronize across instances. Persistent rate limiting requires external state (Redis or similar).
+- **Contract invocation check is best-effort.** The `extractInvokedContractId` helper parses the transaction envelope to verify the invoked contract matches the vault. If the envelope format is unexpected (e.g., wrapped in a fee-bump), the check is skipped rather than failing. A transaction with no extractable contract ID is accepted if its status is SUCCESS.
+- **No signature replay protection across proposals.** A valid signature for one proposal's payload hash is rejected if submitted against a different proposal (different payload hash), but the system does not track consumed signatures.
+- **Testnet only.** The RPC server is initialized with `allowMainnet: false`. Never deploy against Mainnet without a full audit.
+- **No third-party audit.** All cryptographic verification, XDR parsing, and state management code is unaudited.
+
 ### Dependencies
 
 Key security-relevant dependencies:

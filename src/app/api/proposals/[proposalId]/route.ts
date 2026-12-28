@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { xdr, StrKey } from "@stellar/stellar-sdk";
 import { getProposal, listSignatures, updateProposalStatus } from "@/lib/db/queries";
 import { isDatabaseConfigured } from "@/lib/db";
 import { getRpcServer } from "@/lib/stellar";
@@ -18,6 +19,41 @@ const VALID_TRANSITIONS: Record<string, string[]> = {
   ready: ["submitted", "expired"],
   submitted: ["failed"],
 };
+
+function extractInvokedContractId(envelopeXdr: string): string | null {
+  try {
+    const envelope = xdr.TransactionEnvelope.fromXDR(envelopeXdr, "base64") as unknown as {
+      type: string;
+      v1?: { tx: { operations: Array<{ body: {
+        type: string;
+        invokeHostFunctionOp?: { hostFunction: {
+          type: string;
+          invokeContract?: { contractAddress: {
+            type: string;
+            contractId?: { value: Uint8Array } | Uint8Array;
+          } };
+        } };
+      } }> } };
+    };
+    if (envelope.type !== "envelopeTypeTx" || !envelope.v1) {
+      return null;
+    }
+    for (const op of envelope.v1.tx.operations) {
+      if (op.body.type !== "invokeHostFunction") continue;
+      const hf = op.body.invokeHostFunctionOp?.hostFunction;
+      if (!hf || hf.type !== "hostFunctionTypeInvokeContract") continue;
+      const ca = hf.invokeContract?.contractAddress;
+      if (!ca || ca.type !== "scAddressTypeContract") continue;
+      const raw = ca.contractId;
+      if (!raw) continue;
+      const bytes = raw instanceof Uint8Array ? raw : raw.value;
+      return StrKey.encodeContract(Buffer.from(bytes));
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 export async function GET(
   _request: Request,
@@ -68,7 +104,6 @@ export async function PATCH(
 
   const { status, txHash } = bodyResult.data;
 
-  // Validate state transition
   const allowed = VALID_TRANSITIONS[proposal.status];
   if (!allowed || !allowed.includes(status)) {
     return NextResponse.json(
@@ -79,7 +114,6 @@ export async function PATCH(
     );
   }
 
-  // "submitted" requires a txHash and on-chain verification
   if (status === "submitted") {
     if (!txHash) {
       return NextResponse.json(
@@ -99,6 +133,22 @@ export async function PATCH(
           { status: 422 },
         );
       }
+
+      const envelopeXdr = (txResponse as { envelopeXdr?: { toXDR: (fmt: string) => string } }).envelopeXdr;
+      if (envelopeXdr) {
+        const xdrBase64 = typeof envelopeXdr === "string"
+          ? envelopeXdr
+          : envelopeXdr.toXDR("base64");
+        const invokedContract = extractInvokedContractId(xdrBase64);
+        if (invokedContract && invokedContract !== proposal.vaultId) {
+          return NextResponse.json(
+            {
+              error: `Transaction invokes contract ${invokedContract}, expected vault ${proposal.vaultId}`,
+            },
+            { status: 422 },
+          );
+        }
+      }
     } catch {
       return NextResponse.json(
         { error: "Failed to verify transaction on Soroban RPC" },
@@ -106,9 +156,6 @@ export async function PATCH(
       );
     }
   }
-
-  // "ready" is not client-settable — it was removed from the allowed transitions above
-  // "collecting" is the initial state and not externally settable
 
   await updateProposalStatus(proposalId, status, txHash);
   const updated = await getProposal(proposalId);
