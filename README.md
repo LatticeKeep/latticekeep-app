@@ -142,6 +142,38 @@ All four checks must pass before committing:
 npm run typecheck && npm run lint && npm test && npm run build
 ```
 
+## Database Schema Rollout
+
+This project uses **`drizzle-kit push`** (schema-first, no migration journal). The SQL files in `drizzle/` are reference snapshots.
+
+### New installation
+
+```bash
+npx drizzle-kit push
+```
+
+This creates all tables (`vaults`, `proposals`, `partial_signatures`, `indexed_events`, `rate_limits`) from the Drizzle schema.
+
+### Existing installation (adding `rate_limits`)
+
+If your database already has the core tables but is missing `rate_limits`, apply the security migration manually:
+
+```bash
+psql "$DATABASE_URL" -f drizzle/0001_security.sql
+```
+
+Or run `npx drizzle-kit push`, which reconciles the live schema with the Drizzle definitions and adds missing tables.
+
+### Rate-limits table cleanup
+
+The `rate_limits` table grows one row per `(resource, identifier)` pair. Identifiers are derived from contract IDs (user-supplied, but validated to 56-char Stellar format). To prevent unbounded growth, schedule periodic cleanup of stale entries:
+
+```sql
+DELETE FROM rate_limits WHERE last_action_at < NOW() - interval '7 days';
+```
+
+Run this via a cron job or database-level scheduled task (e.g., `pg_cron`).
+
 ## Deployment ($0 Vercel Hobby + Neon Free Tier)
 
 1. Create a [Neon](https://neon.tech) database (free tier)

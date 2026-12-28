@@ -23,10 +23,15 @@ interface ParsedTxV1 {
   tx: { operations: EnvelopeOp[] };
 }
 
+interface ParsedInnerEnvelope {
+  type: string;
+  v1?: ParsedTxV1;
+}
+
 interface ParsedEnvelope {
   type: string;
   v1?: ParsedTxV1;
-  feeBump?: { tx: { innerTx: ParsedTxV1 } };
+  feeBump?: { tx: { innerTx: ParsedInnerEnvelope } };
 }
 
 export interface VerifyResult {
@@ -38,8 +43,16 @@ function getOperationsFromEnvelope(envelope: ParsedEnvelope): EnvelopeOp[] | nul
   if (envelope.type === "envelopeTypeTx" && envelope.v1) {
     return envelope.v1.tx.operations;
   }
-  if (envelope.type === "envelopeTypeFeeBump" && envelope.feeBump) {
-    return envelope.feeBump.tx.innerTx.tx.operations;
+  if (
+    (envelope.type === "envelopeTypeFeeBump" ||
+      envelope.type === "envelopeTypeTxFeeBump") &&
+    envelope.feeBump
+  ) {
+    const inner = envelope.feeBump.tx.innerTx;
+    if (inner.v1) {
+      return inner.v1.tx.operations;
+    }
+    return null;
   }
   return null;
 }
@@ -75,7 +88,8 @@ export function verifyProposalEnvelope(
 
   if (
     envelope.type !== "envelopeTypeTx" &&
-    envelope.type !== "envelopeTypeFeeBump"
+    envelope.type !== "envelopeTypeFeeBump" &&
+    envelope.type !== "envelopeTypeTxFeeBump"
   ) {
     return {
       valid: false,
@@ -88,48 +102,49 @@ export function verifyProposalEnvelope(
     return { valid: false, error: "Envelope contains no operations" };
   }
 
-  let matchedInvokeXdr: string | null = null;
-  let invokeCount = 0;
-
-  for (const op of operations) {
-    if (op.body.type !== "invokeHostFunction") continue;
-    const hf = op.body.invokeHostFunctionOp?.hostFunction;
-    if (!hf || hf.type !== "hostFunctionTypeInvokeContract") continue;
-
-    invokeCount++;
-    const contractId = extractContractId(op);
-    if (contractId !== proposal.vaultId) {
-      return {
-        valid: false,
-        error: `Transaction invokes contract ${contractId ?? "unknown"}, expected vault ${proposal.vaultId}`,
-      };
-    }
-
-    const ic = hf.invokeContract;
-    if (!ic) {
-      return { valid: false, error: "Missing invokeContract args" };
-    }
-
-    try {
-      matchedInvokeXdr = ic.toXDR("base64");
-    } catch {
-      return {
-        valid: false,
-        error: "Failed to serialize envelope invokeContract args",
-      };
-    }
+  if (operations.length !== 1) {
+    return {
+      valid: false,
+      error: `Envelope must contain exactly 1 operation, found ${operations.length}`,
+    };
   }
 
-  if (invokeCount === 0) {
+  const op = operations[0]!;
+  if (op.body.type !== "invokeHostFunction") {
+    return {
+      valid: false,
+      error: `Expected invokeHostFunction operation, found ${op.body.type}`,
+    };
+  }
+
+  const hf = op.body.invokeHostFunctionOp?.hostFunction;
+  if (!hf || hf.type !== "hostFunctionTypeInvokeContract") {
     return {
       valid: false,
       error: "No invokeHostFunction operation found in envelope",
     };
   }
-  if (invokeCount > 1) {
+
+  const contractId = extractContractId(op);
+  if (contractId !== proposal.vaultId) {
     return {
       valid: false,
-      error: "Multiple invokeContract operations found in envelope",
+      error: `Transaction invokes contract ${contractId ?? "unknown"}, expected vault ${proposal.vaultId}`,
+    };
+  }
+
+  const ic = hf.invokeContract;
+  if (!ic) {
+    return { valid: false, error: "Missing invokeContract args" };
+  }
+
+  let matchedInvokeXdr: string;
+  try {
+    matchedInvokeXdr = ic.toXDR("base64");
+  } catch {
+    return {
+      valid: false,
+      error: "Failed to serialize envelope invokeContract args",
     };
   }
 

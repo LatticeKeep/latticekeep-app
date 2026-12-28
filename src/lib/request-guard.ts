@@ -11,7 +11,7 @@ export async function parseBody<T>(
   schema: z.ZodType<T>,
 ): Promise<ParseResult<T>> {
   const contentType = request.headers.get("content-type");
-  if (contentType && !contentType.includes("application/json")) {
+  if (!contentType || !contentType.includes("application/json")) {
     return { ok: false, error: "Content-Type must be application/json" };
   }
 

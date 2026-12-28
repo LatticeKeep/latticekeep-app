@@ -167,7 +167,8 @@ export async function checkRateLimit(
 ): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
   const db = getDb();
   const result = await db.execute<{
-    elapsed_secs: string;
+    was_updated: string;
+    secs_remaining: string;
   }>(sql`
     INSERT INTO rate_limits (resource, identifier, last_action_at)
     VALUES (${resource}, ${identifier}, NOW())
@@ -177,7 +178,11 @@ export async function checkRateLimit(
         THEN NOW()
         ELSE rate_limits.last_action_at
       END
-    RETURNING EXTRACT(EPOCH FROM (NOW() - last_action_at))::text AS elapsed_secs
+    RETURNING
+      (last_action_at = NOW())::text AS was_updated,
+      GREATEST(0, EXTRACT(EPOCH FROM (
+        last_action_at + make_interval(secs => ${cooldownSeconds}::double precision) - NOW()
+      )))::text AS secs_remaining
   `);
 
   const row = result.rows[0];
@@ -185,12 +190,11 @@ export async function checkRateLimit(
     return { allowed: true, retryAfterSeconds: 0 };
   }
 
-  const elapsed = parseFloat(row.elapsed_secs);
-  if (elapsed < 1) {
+  if (row.was_updated === "true") {
     return { allowed: true, retryAfterSeconds: 0 };
   }
 
-  const remaining = cooldownSeconds - elapsed;
+  const remaining = parseFloat(row.secs_remaining);
   return {
     allowed: false,
     retryAfterSeconds: Math.max(1, Math.ceil(remaining)),
@@ -207,7 +211,7 @@ export async function countRecentRows(
   const cutoff = new Date(Date.now() - windowSeconds * 1000);
   if (table === "proposals") {
     const rows = await db
-      .select({ id: proposals.id })
+      .select({ cnt: sql<number>`count(*)` })
       .from(proposals)
       .where(
         and(
@@ -215,11 +219,11 @@ export async function countRecentRows(
           sql`${proposals.createdAt} >= ${cutoff}`,
         ),
       );
-    return rows.length;
+    return Number(rows[0]?.cnt ?? 0);
   }
   const rows = await db
-    .select({ contractId: vaults.contractId })
+    .select({ cnt: sql<number>`count(*)` })
     .from(vaults)
     .where(sql`${vaults.createdAt} >= ${cutoff}`);
-  return rows.length;
+  return Number(rows[0]?.cnt ?? 0);
 }

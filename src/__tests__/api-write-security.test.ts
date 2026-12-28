@@ -15,6 +15,8 @@ import {
   Networks,
   Operation,
   Asset,
+  nativeToScVal,
+  Address,
 } from "@stellar/stellar-sdk";
 import { verifySubmittedSignature } from "@/lib/signature-verify";
 import { parseBody } from "@/lib/request-guard";
@@ -30,6 +32,27 @@ const mockGetVault = vi.fn();
 const mockInsertProposal = vi.fn();
 const mockCheckRateLimit = vi.fn();
 const mockCountRecent = vi.fn();
+
+const TEST_CONTRACT_ID =
+  "CDPMUPPXH35FDY24TOUYAL5BVVGSNDAF6ZSZ2MKZUT2E5CJE525ITQQT";
+const WRONG_CONTRACT_ID =
+  "CDG43TONZXG43TONZXG43TONZXG43TONZXG43TONZXG43TONZXG42EVB";
+
+const TEST_DESTINATION = Keypair.random().publicKey();
+const TEST_ASSET_CONTRACT_ID = Asset.native().contractId(Networks.TESTNET);
+const TEST_AMOUNT_STROOPS = 1000000000n; // 100 XLM
+
+function buildTransferArgs(
+  destination: string,
+  assetContractId: string,
+  amount: bigint,
+): stellarXdr.ScVal[] {
+  return [
+    new Address(destination).toScVal(),
+    new Address(assetContractId).toScVal(),
+    nativeToScVal(amount, { type: "i128" }),
+  ];
+}
 
 vi.mock("@/lib/db/queries", () => ({
   getProposal: (...args: unknown[]) => mockGetProposal(...args),
@@ -53,12 +76,16 @@ vi.mock("@/lib/db", () => ({
 
 vi.mock("@/lib/stellar", () => ({
   getRpcServer: () => mockGetRpcServer(),
-  getVaultClient: vi.fn(() => ({
-    buildTransferOperation: () =>
+  getVaultClient: vi.fn((contractId: string) => ({
+    buildTransferOperation: (
+      destination: string,
+      assetContractId: string,
+      amount: bigint,
+    ) =>
       Operation.invokeContractFunction({
-        contract: TEST_CONTRACT_ID,
+        contract: contractId,
         function: "transfer",
-        args: [],
+        args: buildTransferArgs(destination, assetContractId, amount),
       }),
   })),
   getVerifierClient: vi.fn(),
@@ -80,11 +107,6 @@ const PAYLOAD_HASH_HEX = "ab".repeat(32);
 const PAYLOAD_HASH = Uint8Array.from(
   Array.from({ length: 32 }, () => 0xab),
 );
-
-const TEST_CONTRACT_ID =
-  "CDPMUPPXH35FDY24TOUYAL5BVVGSNDAF6ZSZ2MKZUT2E5CJE525ITQQT";
-const WRONG_CONTRACT_ID =
-  "CDG43TONZXG43TONZXG43TONZXG43TONZXG43TONZXG43TONZXG42EVB";
 
 function buildInvokeContractTx(
   contractId: string,
@@ -108,6 +130,128 @@ function buildInvokeContractTx(
   tx.sign(sourceKp);
   return tx.toEnvelope().toXDR("base64");
 }
+
+function buildMultiOpTx(
+  contractId: string,
+  fnName = "transfer",
+  args: stellarXdr.ScVal[] = [],
+): string {
+  const sourceKp = Keypair.random();
+  const sourceAccount = new Account(sourceKp.publicKey(), "100");
+  const op = Operation.invokeContractFunction({
+    contract: contractId,
+    function: fnName,
+    args,
+  });
+  const paymentOp = Operation.payment({
+    destination: Keypair.random().publicKey(),
+    asset: Asset.native(),
+    amount: "10",
+  });
+  const tx = new TransactionBuilder(sourceAccount, {
+    fee: "10000000",
+    networkPassphrase: Networks.TESTNET,
+  })
+    .addOperation(op)
+    .addOperation(paymentOp)
+    .setTimeout(300)
+    .build();
+  tx.sign(sourceKp);
+  return tx.toEnvelope().toXDR("base64");
+}
+
+function buildRealTransferArgs() {
+  return buildTransferArgs(
+    TEST_DESTINATION,
+    TEST_ASSET_CONTRACT_ID,
+    TEST_AMOUNT_STROOPS,
+  );
+}
+
+// ─── Disabled endpoints (Section 1) ────────────────────────────────
+
+describe("disabled write endpoints", () => {
+  it("POST /api/vaults returns 403", async () => {
+    const { POST } = await import("@/app/api/vaults/route");
+    const res = await POST();
+    expect(res.status).toBe(403);
+    const json = await res.json();
+    expect(json.error).toContain("disabled");
+    expect(json.error).toContain("authentication");
+  });
+
+  it("POST /api/vaults does not perform database writes", async () => {
+    const { POST } = await import("@/app/api/vaults/route");
+    await POST();
+    expect(mockGetVault).not.toHaveBeenCalled();
+    expect(mockCheckRateLimit).not.toHaveBeenCalled();
+  });
+
+  it("POST /api/vaults/[id]/proposals returns 403", async () => {
+    const { POST } = await import("@/app/api/vaults/[id]/proposals/route");
+    const res = await POST();
+    expect(res.status).toBe(403);
+    const json = await res.json();
+    expect(json.error).toContain("disabled");
+  });
+
+  it("POST /api/vaults/[id]/proposals does not perform database writes", async () => {
+    const { POST } = await import("@/app/api/vaults/[id]/proposals/route");
+    await POST();
+    expect(mockInsertProposal).not.toHaveBeenCalled();
+    expect(mockCheckRateLimit).not.toHaveBeenCalled();
+  });
+
+  it("POST /api/vaults/[id]/sync returns 403", async () => {
+    const { POST } = await import("@/app/api/vaults/[id]/sync/route");
+    const res = await POST();
+    expect(res.status).toBe(403);
+    const json = await res.json();
+    expect(json.error).toContain("disabled");
+  });
+
+  it("POST /api/vaults/[id]/sync does not perform RPC calls", async () => {
+    const { POST } = await import("@/app/api/vaults/[id]/sync/route");
+    await POST();
+    expect(mockGetRpcServer).not.toHaveBeenCalled();
+  });
+
+  it("POST /api/proposals/[proposalId]/simulate returns 403", async () => {
+    const { POST } = await import(
+      "@/app/api/proposals/[proposalId]/simulate/route"
+    );
+    const res = await POST();
+    expect(res.status).toBe(403);
+    const json = await res.json();
+    expect(json.error).toContain("disabled");
+  });
+
+  it("POST /api/proposals/[proposalId]/simulate does not perform RPC calls or db writes", async () => {
+    const { POST } = await import(
+      "@/app/api/proposals/[proposalId]/simulate/route"
+    );
+    await POST();
+    expect(mockGetProposal).not.toHaveBeenCalled();
+    expect(mockGetRpcServer).not.toHaveBeenCalled();
+  });
+
+  it("GET /api/vaults still works (read-only)", async () => {
+    const { GET } = await import("@/app/api/vaults/route");
+    const res = await GET();
+    expect(res.status).toBe(200);
+  });
+
+  it("GET /api/vaults/[id]/proposals still works (read-only)", async () => {
+    const { GET } = await import("@/app/api/vaults/[id]/proposals/route");
+    const request = new Request(
+      `http://localhost/api/vaults/${TEST_CONTRACT_ID}/proposals`,
+    );
+    const res = await GET(request, {
+      params: Promise.resolve({ id: TEST_CONTRACT_ID }),
+    });
+    expect(res.status).toBe(200);
+  });
+});
 
 // ─── Signature verification ──────────────────────────────────────────
 
@@ -272,12 +416,13 @@ describe("signature verification security", () => {
 describe("request body guard", () => {
   function makeRequest(
     body: string | unknown,
-    opts?: { contentLength?: number; contentType?: string },
+    opts?: { contentLength?: number; contentType?: string; omitContentType?: boolean },
   ): Request {
     const json = typeof body === "string" ? body : JSON.stringify(body);
-    const headers: Record<string, string> = {
-      "content-type": opts?.contentType ?? "application/json",
-    };
+    const headers: Record<string, string> = {};
+    if (!opts?.omitContentType) {
+      headers["content-type"] = opts?.contentType ?? "application/json";
+    }
     if (opts?.contentLength !== undefined) {
       headers["content-length"] = opts.contentLength.toString();
     }
@@ -323,11 +468,49 @@ describe("request body guard", () => {
     if (!result.ok) expect(result.error).toContain("Content-Type");
   });
 
+  it("rejects missing content type", async () => {
+    const req = makeRequest(
+      JSON.stringify({ contractId: TEST_CONTRACT_ID, label: "Test" }),
+      { omitContentType: true },
+    );
+    const result = await parseBody(req, registerVaultSchema);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain("Content-Type");
+  });
+
+  it("accepts application/json with charset parameter", async () => {
+    const req = makeRequest(
+      { contractId: TEST_CONTRACT_ID, label: "Test" },
+      { contentType: "application/json; charset=utf-8" },
+    );
+    const result = await parseBody(req, registerVaultSchema);
+    expect(result.ok).toBe(true);
+  });
+
   it("rejects invalid JSON", async () => {
     const req = makeRequest("not json{{{");
     const result = await parseBody(req, addSignatureSchema);
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error).toContain("Invalid JSON");
+  });
+
+  it("rejects invalid UTF-8 input gracefully", async () => {
+    const invalidUtf8 = new Uint8Array([0x7b, 0xff, 0xfe, 0x7d]); // {<invalid><invalid>}
+    const request = new Request("http://localhost/test", {
+      method: "POST",
+      body: invalidUtf8,
+      headers: { "content-type": "application/json" },
+    });
+    const result = await parseBody(request, registerVaultSchema);
+    expect(result.ok).toBe(false);
+  });
+
+  it("rejects misleading content-length smaller than actual body", async () => {
+    const bigPayload = JSON.stringify({ data: "x".repeat(70_000) });
+    const req = makeRequest(bigPayload, { contentLength: 10 });
+    const result = await parseBody(req, addSignatureSchema);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain("too large");
   });
 
   it("rejects schema-invalid data", async () => {
@@ -345,9 +528,22 @@ describe("request body guard", () => {
     const result = await parseBody(req, registerVaultSchema);
     expect(result.ok).toBe(true);
   });
+
+  it("handles oversized streamed body with correct UTF-8 multibyte counting", async () => {
+    const twoByteChar = "\u00e9"; // é — 2 bytes in UTF-8
+    const count = Math.ceil((64 * 1024) / 2) + 100;
+    const payload = JSON.stringify({ data: twoByteChar.repeat(count) });
+    const byteLen = new TextEncoder().encode(payload).byteLength;
+    if (byteLen > 64 * 1024) {
+      const req = makeRequest(payload);
+      const result = await parseBody(req, addSignatureSchema);
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.error).toContain("too large");
+    }
+  });
 });
 
-// ─── Transaction envelope verification (fail closed) ────────────────
+// ─── Transaction envelope verification ────────────────────────────────
 
 describe("transaction envelope verification", () => {
   it("rejects when envelope XDR is empty", () => {
@@ -355,7 +551,7 @@ describe("transaction envelope verification", () => {
       vaultId: TEST_CONTRACT_ID,
       kind: "transfer",
       payloadJson: {
-        destination: Keypair.random().publicKey(),
+        destination: TEST_DESTINATION,
         asset: "native",
         amount: "100",
       },
@@ -375,12 +571,13 @@ describe("transaction envelope verification", () => {
   });
 
   it("rejects envelope invoking wrong contract", () => {
-    const envelopeXdr = buildInvokeContractTx(WRONG_CONTRACT_ID);
+    const args = buildRealTransferArgs();
+    const envelopeXdr = buildInvokeContractTx(WRONG_CONTRACT_ID, "transfer", args);
     const result = verifyProposalEnvelope(envelopeXdr, {
       vaultId: TEST_CONTRACT_ID,
       kind: "transfer",
       payloadJson: {
-        destination: Keypair.random().publicKey(),
+        destination: TEST_DESTINATION,
         asset: "native",
         amount: "100",
       },
@@ -414,25 +611,228 @@ describe("transaction envelope verification", () => {
       payloadJson: {},
     });
     expect(result.valid).toBe(false);
-    expect(result.error).toContain("No invokeHostFunction");
+    expect(result.error).toContain("invokeHostFunction");
   });
 
-  it("accepts matching envelope for same contract invocation", () => {
+  it("rejects envelope with additional operations", () => {
+    const args = buildRealTransferArgs();
+    const envelopeXdr = buildMultiOpTx(TEST_CONTRACT_ID, "transfer", args);
+    const result = verifyProposalEnvelope(envelopeXdr, {
+      vaultId: TEST_CONTRACT_ID,
+      kind: "transfer",
+      payloadJson: {
+        destination: TEST_DESTINATION,
+        asset: "native",
+        amount: "100",
+      },
+    });
+    expect(result.valid).toBe(false);
+    expect(result.error).toContain("exactly 1 operation");
+  });
+
+  it("accepts matching envelope with correct proposal payload", () => {
+    const args = buildRealTransferArgs();
     const envelopeXdr = buildInvokeContractTx(
       TEST_CONTRACT_ID,
       "transfer",
-      [],
+      args,
     );
     const result = verifyProposalEnvelope(envelopeXdr, {
       vaultId: TEST_CONTRACT_ID,
       kind: "transfer",
       payloadJson: {
-        destination: Keypair.random().publicKey(),
+        destination: TEST_DESTINATION,
         asset: "native",
         amount: "100",
       },
     });
     expect(result.valid).toBe(true);
+  });
+
+  it("rejects envelope with wrong destination", () => {
+    const wrongDestination = Keypair.random().publicKey();
+    const args = buildTransferArgs(
+      wrongDestination,
+      TEST_ASSET_CONTRACT_ID,
+      TEST_AMOUNT_STROOPS,
+    );
+    const envelopeXdr = buildInvokeContractTx(
+      TEST_CONTRACT_ID,
+      "transfer",
+      args,
+    );
+    const result = verifyProposalEnvelope(envelopeXdr, {
+      vaultId: TEST_CONTRACT_ID,
+      kind: "transfer",
+      payloadJson: {
+        destination: TEST_DESTINATION,
+        asset: "native",
+        amount: "100",
+      },
+    });
+    expect(result.valid).toBe(false);
+    expect(result.error).toContain("does not match");
+  });
+
+  it("rejects envelope with wrong amount", () => {
+    const wrongAmount = 999n;
+    const args = buildTransferArgs(
+      TEST_DESTINATION,
+      TEST_ASSET_CONTRACT_ID,
+      wrongAmount,
+    );
+    const envelopeXdr = buildInvokeContractTx(
+      TEST_CONTRACT_ID,
+      "transfer",
+      args,
+    );
+    const result = verifyProposalEnvelope(envelopeXdr, {
+      vaultId: TEST_CONTRACT_ID,
+      kind: "transfer",
+      payloadJson: {
+        destination: TEST_DESTINATION,
+        asset: "native",
+        amount: "100",
+      },
+    });
+    expect(result.valid).toBe(false);
+    expect(result.error).toContain("does not match");
+  });
+
+  it("rejects envelope with wrong asset", () => {
+    const wrongAssetId = "CDPMUPPXH35FDY24TOUYAL5BVVGSNDAF6ZSZ2MKZUT2E5CJE525ITQQT";
+    const args = buildTransferArgs(
+      TEST_DESTINATION,
+      wrongAssetId,
+      TEST_AMOUNT_STROOPS,
+    );
+    const envelopeXdr = buildInvokeContractTx(
+      TEST_CONTRACT_ID,
+      "transfer",
+      args,
+    );
+    const result = verifyProposalEnvelope(envelopeXdr, {
+      vaultId: TEST_CONTRACT_ID,
+      kind: "transfer",
+      payloadJson: {
+        destination: TEST_DESTINATION,
+        asset: "native",
+        amount: "100",
+      },
+    });
+    expect(result.valid).toBe(false);
+    expect(result.error).toContain("does not match");
+  });
+
+  it("rejects envelope with wrong function name", () => {
+    const args = buildRealTransferArgs();
+    const envelopeXdr = buildInvokeContractTx(
+      TEST_CONTRACT_ID,
+      "wrong_function",
+      args,
+    );
+    const result = verifyProposalEnvelope(envelopeXdr, {
+      vaultId: TEST_CONTRACT_ID,
+      kind: "transfer",
+      payloadJson: {
+        destination: TEST_DESTINATION,
+        asset: "native",
+        amount: "100",
+      },
+    });
+    expect(result.valid).toBe(false);
+    expect(result.error).toContain("does not match");
+  });
+
+  it("handles fee-bump envelope correctly (accepts valid inner tx)", () => {
+    const args = buildRealTransferArgs();
+    const sourceKp = Keypair.random();
+    const sourceAccount = new Account(sourceKp.publicKey(), "100");
+    const op = Operation.invokeContractFunction({
+      contract: TEST_CONTRACT_ID,
+      function: "transfer",
+      args,
+    });
+    const innerTx = new TransactionBuilder(sourceAccount, {
+      fee: "10000000",
+      networkPassphrase: Networks.TESTNET,
+    })
+      .addOperation(op)
+      .setTimeout(300)
+      .build();
+    innerTx.sign(sourceKp);
+
+    const feeBumpTx = TransactionBuilder.buildFeeBumpTransaction(
+      sourceKp,
+      "20000000",
+      innerTx,
+      Networks.TESTNET,
+    );
+    feeBumpTx.sign(sourceKp);
+    const feeBumpXdr = feeBumpTx.toEnvelope().toXDR("base64");
+
+    const result = verifyProposalEnvelope(feeBumpXdr, {
+      vaultId: TEST_CONTRACT_ID,
+      kind: "transfer",
+      payloadJson: {
+        destination: TEST_DESTINATION,
+        asset: "native",
+        amount: "100",
+      },
+    });
+    expect(result.valid).toBe(true);
+  });
+
+  it("rejects fee-bump envelope with wrong contract", () => {
+    const args = buildRealTransferArgs();
+    const sourceKp = Keypair.random();
+    const sourceAccount = new Account(sourceKp.publicKey(), "100");
+    const op = Operation.invokeContractFunction({
+      contract: WRONG_CONTRACT_ID,
+      function: "transfer",
+      args,
+    });
+    const innerTx = new TransactionBuilder(sourceAccount, {
+      fee: "10000000",
+      networkPassphrase: Networks.TESTNET,
+    })
+      .addOperation(op)
+      .setTimeout(300)
+      .build();
+    innerTx.sign(sourceKp);
+
+    const feeBumpTx = TransactionBuilder.buildFeeBumpTransaction(
+      sourceKp,
+      "20000000",
+      innerTx,
+      Networks.TESTNET,
+    );
+    feeBumpTx.sign(sourceKp);
+    const feeBumpXdr = feeBumpTx.toEnvelope().toXDR("base64");
+
+    const result = verifyProposalEnvelope(feeBumpXdr, {
+      vaultId: TEST_CONTRACT_ID,
+      kind: "transfer",
+      payloadJson: {
+        destination: TEST_DESTINATION,
+        asset: "native",
+        amount: "100",
+      },
+    });
+    expect(result.valid).toBe(false);
+  });
+
+  it("rejects unsupported envelope format (sorobanAuth type)", () => {
+    const fakeXdr = Buffer.from(
+      "000000050000000000000000",
+      "hex",
+    ).toString("base64");
+    const result = verifyProposalEnvelope(fakeXdr, {
+      vaultId: TEST_CONTRACT_ID,
+      kind: "transfer",
+      payloadJson: {},
+    });
+    expect(result.valid).toBe(false);
   });
 });
 
@@ -543,14 +943,14 @@ describe("proposal PATCH route (mocked)", () => {
   });
 
   it("rejects when envelope invokes wrong contract", async () => {
-    const wrongEnvelope = buildInvokeContractTx(WRONG_CONTRACT_ID);
+    const wrongEnvelope = buildInvokeContractTx(WRONG_CONTRACT_ID, "transfer", buildRealTransferArgs());
     mockGetProposal.mockResolvedValue({
       id: "test-id",
       vaultId: TEST_CONTRACT_ID,
       status: "collecting",
       kind: "transfer",
       payloadJson: {
-        destination: Keypair.random().publicKey(),
+        destination: TEST_DESTINATION,
         asset: "native",
         amount: "100",
       },
@@ -569,7 +969,8 @@ describe("proposal PATCH route (mocked)", () => {
   });
 
   it("sets status to 'submitted' on verified SUCCESS tx", async () => {
-    const correctEnvelope = buildInvokeContractTx(TEST_CONTRACT_ID);
+    const args = buildRealTransferArgs();
+    const correctEnvelope = buildInvokeContractTx(TEST_CONTRACT_ID, "transfer", args);
     mockGetProposal
       .mockResolvedValueOnce({
         id: "test-id",
@@ -577,7 +978,7 @@ describe("proposal PATCH route (mocked)", () => {
         status: "collecting",
         kind: "transfer",
         payloadJson: {
-          destination: Keypair.random().publicKey(),
+          destination: TEST_DESTINATION,
           asset: "native",
           amount: "100",
         },
@@ -605,7 +1006,8 @@ describe("proposal PATCH route (mocked)", () => {
   });
 
   it("sets status to 'failed' on verified FAILED tx", async () => {
-    const correctEnvelope = buildInvokeContractTx(TEST_CONTRACT_ID);
+    const args = buildRealTransferArgs();
+    const correctEnvelope = buildInvokeContractTx(TEST_CONTRACT_ID, "transfer", args);
     mockGetProposal
       .mockResolvedValueOnce({
         id: "test-id",
@@ -613,7 +1015,7 @@ describe("proposal PATCH route (mocked)", () => {
         status: "collecting",
         kind: "transfer",
         payloadJson: {
-          destination: Keypair.random().publicKey(),
+          destination: TEST_DESTINATION,
           asset: "native",
           amount: "100",
         },
@@ -692,6 +1094,34 @@ describe("proposal PATCH route (mocked)", () => {
     const res = await callPatch("test-id", { status: "expired" });
     expect(res.status).toBe(400);
   });
+
+  it("rejects PATCH when envelope has wrong destination in route handler", async () => {
+    const wrongDest = Keypair.random().publicKey();
+    const args = buildTransferArgs(wrongDest, TEST_ASSET_CONTRACT_ID, TEST_AMOUNT_STROOPS);
+    const wrongEnvelope = buildInvokeContractTx(TEST_CONTRACT_ID, "transfer", args);
+    mockGetProposal.mockResolvedValue({
+      id: "test-id",
+      vaultId: TEST_CONTRACT_ID,
+      status: "collecting",
+      kind: "transfer",
+      payloadJson: {
+        destination: TEST_DESTINATION,
+        asset: "native",
+        amount: "100",
+      },
+      expirationLedger: 999999,
+    });
+    mockGetRpcServer.mockReturnValue({
+      getLatestLedger: () => Promise.resolve({ sequence: 100 }),
+      getTransaction: () =>
+        Promise.resolve({ status: "SUCCESS", envelopeXdr: wrongEnvelope }),
+    });
+
+    const res = await callPatch("test-id", { txHash: "ab".repeat(32) });
+    expect(res.status).toBe(422);
+    const json = await res.json();
+    expect(json.error).toContain("verification failed");
+  });
 });
 
 // ─── Vault registration validation ──────────────────────────────────
@@ -719,97 +1149,5 @@ describe("vault registration validation", () => {
       label: "Good Vault",
     });
     expect(result.success).toBe(true);
-  });
-});
-
-// ─── Proposal creation endpoint ─────────────────────────────────────
-
-describe("proposal creation endpoint (mocked)", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
-
-  async function callPost(vaultId: string, body: unknown) {
-    const { POST } = await import(
-      "@/app/api/vaults/[id]/proposals/route"
-    );
-    const request = new Request(
-      `http://localhost/api/vaults/${vaultId}/proposals`,
-      {
-        method: "POST",
-        body: JSON.stringify(body),
-        headers: { "content-type": "application/json" },
-      },
-    );
-    return POST(request, {
-      params: Promise.resolve({ id: vaultId }),
-    });
-  }
-
-  it("uses parseBody instead of raw request.json()", async () => {
-    mockGetVault.mockResolvedValue({ contractId: TEST_CONTRACT_ID });
-    mockCheckRateLimit.mockResolvedValue({
-      allowed: true,
-      retryAfterSeconds: 0,
-    });
-    mockCountRecent.mockResolvedValue(0);
-
-    const bigPayload = "x".repeat(100_000);
-    const res = await callPost(TEST_CONTRACT_ID, { data: bigPayload });
-    expect([400, 429]).toContain(res.status);
-  });
-
-  it("enforces rate limit on proposal creation", async () => {
-    mockGetVault.mockResolvedValue({ contractId: TEST_CONTRACT_ID });
-    mockCheckRateLimit.mockResolvedValue({
-      allowed: false,
-      retryAfterSeconds: 8,
-    });
-
-    const res = await callPost(TEST_CONTRACT_ID, {
-      kind: "transfer",
-      title: "Test",
-      payloadJson: {},
-      authEntryXdr: "AAAA",
-      payloadHashHex: "ab".repeat(32),
-      nonce: "123",
-      expirationLedger: 999,
-    });
-    expect(res.status).toBe(429);
-  });
-
-  it("enforces max proposals per vault per hour", async () => {
-    mockGetVault.mockResolvedValue({ contractId: TEST_CONTRACT_ID });
-    mockCheckRateLimit.mockResolvedValue({
-      allowed: true,
-      retryAfterSeconds: 0,
-    });
-    mockCountRecent.mockResolvedValue(50);
-
-    const res = await callPost(TEST_CONTRACT_ID, {
-      kind: "transfer",
-      title: "Test",
-      payloadJson: {},
-      authEntryXdr: "AAAA",
-      payloadHashHex: "ab".repeat(32),
-      nonce: "123",
-      expirationLedger: 999,
-    });
-    expect(res.status).toBe(429);
-  });
-
-  it("validates proposal against schema", async () => {
-    mockGetVault.mockResolvedValue({ contractId: TEST_CONTRACT_ID });
-    mockCheckRateLimit.mockResolvedValue({
-      allowed: true,
-      retryAfterSeconds: 0,
-    });
-    mockCountRecent.mockResolvedValue(0);
-
-    const res = await callPost(TEST_CONTRACT_ID, {
-      kind: "invalid_kind",
-      title: "",
-    });
-    expect(res.status).toBe(400);
   });
 });
