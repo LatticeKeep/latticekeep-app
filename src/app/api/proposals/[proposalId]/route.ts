@@ -4,6 +4,7 @@ import {
   getProposal,
   listSignatures,
   updateProposalStatusAtomic,
+  checkRateLimit,
 } from "@/lib/db/queries";
 import { isDatabaseConfigured } from "@/lib/db";
 import { getRpcServer } from "@/lib/stellar";
@@ -41,28 +42,35 @@ export async function GET(
     !TERMINAL_STATUSES.has(proposal.status) &&
     proposal.expirationLedger > 0
   ) {
-    try {
-      const server = getRpcServer();
-      const latest = await server.getLatestLedger();
-      if (latest.sequence > proposal.expirationLedger) {
-        const expired = await updateProposalStatusAtomic(
-          proposalId,
-          "expired",
-          SUBMITTABLE_STATUSES,
-        );
-        if (expired) {
-          const updated = await getProposal(proposalId);
-          if (updated) {
-            const sigs = await listSignatures(proposalId);
-            return NextResponse.json({
-              ...updated,
-              signatures: redactSignatures(sigs),
-            });
+    const rateCheck = await checkRateLimit(
+      "proposal-expiry-check",
+      proposalId,
+      10,
+    );
+    if (rateCheck.allowed) {
+      try {
+        const server = getRpcServer();
+        const latest = await server.getLatestLedger();
+        if (latest.sequence > proposal.expirationLedger) {
+          const expired = await updateProposalStatusAtomic(
+            proposalId,
+            "expired",
+            SUBMITTABLE_STATUSES,
+          );
+          if (expired) {
+            const updated = await getProposal(proposalId);
+            if (updated) {
+              const sigs = await listSignatures(proposalId);
+              return NextResponse.json({
+                ...updated,
+                signatures: redactSignatures(sigs),
+              });
+            }
           }
         }
+      } catch {
+        // Ledger check failed — return stale status rather than block reads
       }
-    } catch {
-      // Ledger check failed — return stale status rather than block reads
     }
   }
 
@@ -109,6 +117,21 @@ export async function PATCH(
   }
 
   const { txHash } = bodyResult.data;
+
+  const rateCheck = await checkRateLimit(
+    "proposal-tx-verify",
+    proposalId,
+    5,
+  );
+  if (!rateCheck.allowed) {
+    return NextResponse.json(
+      {
+        error: "Too many verification requests for this proposal",
+        retryAfter: rateCheck.retryAfterSeconds,
+      },
+      { status: 429 },
+    );
+  }
 
   // Check expiration before verifying tx
   try {

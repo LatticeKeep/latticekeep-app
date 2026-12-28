@@ -165,29 +165,42 @@ export async function checkRateLimit(
   identifier: string,
   cooldownSeconds: number,
 ): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
-  const db = getDb();
-  const result = await db.execute<{
-    was_updated: string;
-    secs_remaining: string;
-  }>(sql`
-    INSERT INTO rate_limits (resource, identifier, last_action_at)
-    VALUES (${resource}, ${identifier}, NOW())
-    ON CONFLICT (resource, identifier) DO UPDATE
-      SET last_action_at = CASE
-        WHEN rate_limits.last_action_at + make_interval(secs => ${cooldownSeconds}::double precision) <= NOW()
-        THEN NOW()
-        ELSE rate_limits.last_action_at
-      END
-    RETURNING
-      (last_action_at = NOW())::text AS was_updated,
-      GREATEST(0, EXTRACT(EPOCH FROM (
-        last_action_at + make_interval(secs => ${cooldownSeconds}::double precision) - NOW()
-      )))::text AS secs_remaining
-  `);
+  if (
+    !Number.isFinite(cooldownSeconds) ||
+    cooldownSeconds <= 0 ||
+    cooldownSeconds > 86400
+  ) {
+    return { allowed: false, retryAfterSeconds: 1 };
+  }
+
+  let result: { rows: Array<{ was_updated: string; secs_remaining: string }> };
+  try {
+    const db = getDb();
+    result = await db.execute<{
+      was_updated: string;
+      secs_remaining: string;
+    }>(sql`
+      INSERT INTO rate_limits (resource, identifier, last_action_at)
+      VALUES (${resource}, ${identifier}, NOW())
+      ON CONFLICT (resource, identifier) DO UPDATE
+        SET last_action_at = CASE
+          WHEN rate_limits.last_action_at + make_interval(secs => ${cooldownSeconds}::double precision) <= NOW()
+          THEN NOW()
+          ELSE rate_limits.last_action_at
+        END
+      RETURNING
+        (last_action_at = NOW())::text AS was_updated,
+        GREATEST(0, EXTRACT(EPOCH FROM (
+          last_action_at + make_interval(secs => ${cooldownSeconds}::double precision) - NOW()
+        )))::text AS secs_remaining
+    `);
+  } catch {
+    return { allowed: false, retryAfterSeconds: 1 };
+  }
 
   const row = result.rows[0];
-  if (!row) {
-    return { allowed: true, retryAfterSeconds: 0 };
+  if (!row || (row.was_updated !== "true" && row.was_updated !== "false")) {
+    return { allowed: false, retryAfterSeconds: 1 };
   }
 
   if (row.was_updated === "true") {
@@ -195,6 +208,9 @@ export async function checkRateLimit(
   }
 
   const remaining = parseFloat(row.secs_remaining);
+  if (!Number.isFinite(remaining)) {
+    return { allowed: false, retryAfterSeconds: 1 };
+  }
   return {
     allowed: false,
     retryAfterSeconds: Math.max(1, Math.ceil(remaining)),

@@ -6,12 +6,40 @@ export type ParseResult<T> =
   | { ok: true; data: T }
   | { ok: false; error: string; issues?: unknown };
 
+function isValidJsonContentType(contentType: string | null): boolean {
+  if (!contentType) return false;
+  const semicolonIdx = contentType.indexOf(";");
+  const mediaType =
+    semicolonIdx === -1
+      ? contentType.trim().toLowerCase()
+      : contentType.slice(0, semicolonIdx).trim().toLowerCase();
+  if (mediaType !== "application/json") return false;
+  if (semicolonIdx !== -1) {
+    const params = contentType.slice(semicolonIdx + 1);
+    const parts = params.split(";");
+    for (const part of parts) {
+      const trimmed = part.trim().toLowerCase();
+      if (!trimmed) continue;
+      const eqIdx = trimmed.indexOf("=");
+      if (eqIdx === -1) return false;
+      const key = trimmed.slice(0, eqIdx).trim();
+      const value = trimmed.slice(eqIdx + 1).trim().replace(/^"|"$/g, "");
+      if (key === "charset") {
+        if (value !== "utf-8" && value !== "utf8") return false;
+      }
+    }
+  }
+  return true;
+}
+
+const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true });
+
 export async function parseBody<T>(
   request: Request,
   schema: z.ZodType<T>,
 ): Promise<ParseResult<T>> {
   const contentType = request.headers.get("content-type");
-  if (!contentType || !contentType.includes("application/json")) {
+  if (!isValidJsonContentType(contentType)) {
     return { ok: false, error: "Content-Type must be application/json" };
   }
 
@@ -53,9 +81,18 @@ export async function parseBody<T>(
       offset += chunk.byteLength;
     }
 
-    const text = new TextDecoder().decode(combined);
+    let text: string;
+    try {
+      text = strictUtf8Decoder.decode(combined);
+    } catch {
+      return { ok: false, error: "Request body contains invalid UTF-8" };
+    }
+
     raw = JSON.parse(text);
-  } catch {
+  } catch (err) {
+    if (err instanceof Error && err.message.includes("UTF-8")) {
+      return { ok: false, error: "Request body contains invalid UTF-8" };
+    }
     return { ok: false, error: "Invalid JSON body" };
   }
 

@@ -63,23 +63,29 @@ graph TD
 | Crypto | `@noble/post-quantum` (ML-DSA), `@stellar/stellar-sdk` v17 (Ed25519) |
 | Database | PostgreSQL via Neon serverless + Drizzle ORM |
 | Styling | Tailwind CSS with custom `lattice-*` theme |
-| Testing | Vitest (72 tests) |
+| Testing | Vitest (168 tests) |
 | CI/CD | GitHub Actions + Vercel |
 
 ## API Routes
 
-| Route | Method | Description |
-|-------|--------|------------|
-| `/api/health` | GET | Health check (DB connectivity, config status) |
-| `/api/vaults` | GET, POST | List vaults / register new vault |
-| `/api/vaults/[id]` | GET | Vault details with on-chain state |
-| `/api/vaults/[id]/sync` | POST | Trigger event indexing for a vault |
-| `/api/vaults/[id]/events` | GET | Indexed contract events |
-| `/api/vaults/[id]/proposals` | GET | Proposals for a vault |
-| `/api/proposals/[id]` | GET, PATCH | Proposal details / update status |
-| `/api/proposals/[id]/signatures` | POST | Submit partial signature |
-| `/api/proposals/[id]/simulate` | POST | Two-pass simulation with real auth |
-| `/api/cron/sync` | POST | Cron-triggered event sync (requires `CRON_SECRET`) |
+| Route | Method | Status | Description |
+|-------|--------|--------|------------|
+| `/api/health` | GET | Active | Health check (DB connectivity, config status) |
+| `/api/vaults` | GET | Active | List registered vaults |
+| `/api/vaults` | POST | **Disabled** | Vault registration — disabled pending authentication |
+| `/api/vaults/[id]` | GET | Active | Vault details with on-chain state |
+| `/api/vaults/[id]/sync` | POST | **Disabled** | Manual event sync — disabled pending authentication |
+| `/api/vaults/[id]/events` | GET | Active | Indexed contract events |
+| `/api/vaults/[id]/proposals` | GET | Active | Proposals for a vault |
+| `/api/vaults/[id]/proposals` | POST | **Disabled** | Proposal creation — disabled pending authentication |
+| `/api/proposals/[id]` | GET | Active | Proposal details (rate-limited RPC expiration check) |
+| `/api/proposals/[id]` | PATCH | Active | Verify on-chain transaction status (rate-limited) |
+| `/api/proposals/[id]/signatures` | GET | Active | List proposal signatures |
+| `/api/proposals/[id]/signatures` | POST | Active | Submit cryptographically verified signature (rate-limited) |
+| `/api/proposals/[id]/simulate` | POST | **Disabled** | Two-pass simulation — disabled pending authentication |
+| `/api/cron/sync` | POST | Active | Cron-triggered event sync (requires `CRON_SECRET`) |
+
+> **Note:** Four POST operations (vault registration, proposal creation, manual sync, simulation) are deliberately disabled because no general authentication or authorization system exists. These endpoints return 403. The dashboard UI may still display forms for these operations, but server errors are shown when submission is attempted. See [SECURITY.md](SECURITY.md) for details.
 
 ## Database Schema (Drizzle + Neon Postgres)
 
@@ -132,7 +138,7 @@ Reference `.env.example` for the full template:
 npm run dev        # Development server (port 3000)
 npm run typecheck  # TypeScript strict checking
 npm run lint       # ESLint
-npm test           # 72 tests (Vitest)
+npm test           # 168 tests (Vitest)
 npm run build      # Production build
 ```
 

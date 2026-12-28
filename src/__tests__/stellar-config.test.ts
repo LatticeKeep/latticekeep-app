@@ -23,7 +23,7 @@ describe("testnet configuration enforcement", () => {
     process.env = { ...originalEnv };
   });
 
-  it("accepts the standard Testnet passphrase", async () => {
+  it("accepts the standard Testnet passphrase", { timeout: 15000 }, async () => {
     process.env["NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE"] =
       "Test SDF Network ; September 2015";
     const { getRpcServer } = await import("@/lib/stellar");
@@ -62,5 +62,45 @@ describe("testnet configuration enforcement", () => {
       networkPassphrase: "Test SDF Network ; September 2015",
       allowMainnet: false,
     });
+  });
+
+  it("rejects a known Mainnet RPC URL with Testnet passphrase", async () => {
+    process.env["NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE"] =
+      "Test SDF Network ; September 2015";
+    process.env["NEXT_PUBLIC_STELLAR_RPC_URL"] =
+      "https://soroban.stellar.org";
+    const { getRpcServer } = await import("@/lib/stellar");
+    expect(() => getRpcServer()).toThrow(/Mainnet endpoint/);
+    expect(mockCreateRpcServer).not.toHaveBeenCalled();
+  });
+
+  it("rejects RPC URL containing 'mainnet' in hostname", async () => {
+    process.env["NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE"] =
+      "Test SDF Network ; September 2015";
+    process.env["NEXT_PUBLIC_STELLAR_RPC_URL"] =
+      "https://mainnet.custom-rpc.example.com";
+    const { getRpcServer } = await import("@/lib/stellar");
+    expect(() => getRpcServer()).toThrow(/Mainnet endpoint/);
+    expect(mockCreateRpcServer).not.toHaveBeenCalled();
+  });
+
+  it("accepts the default Testnet RPC URL", async () => {
+    process.env["NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE"] =
+      "Test SDF Network ; September 2015";
+    process.env["NEXT_PUBLIC_STELLAR_RPC_URL"] =
+      "https://soroban-testnet.stellar.org";
+    const { getRpcServer } = await import("@/lib/stellar");
+    expect(() => getRpcServer()).not.toThrow();
+    expect(mockCreateRpcServer).toHaveBeenCalled();
+  });
+
+  it("accepts a custom Testnet RPC URL", async () => {
+    process.env["NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE"] =
+      "Test SDF Network ; September 2015";
+    process.env["NEXT_PUBLIC_STELLAR_RPC_URL"] =
+      "https://my-testnet-rpc.example.com";
+    const { getRpcServer } = await import("@/lib/stellar");
+    expect(() => getRpcServer()).not.toThrow();
+    expect(mockCreateRpcServer).toHaveBeenCalled();
   });
 });

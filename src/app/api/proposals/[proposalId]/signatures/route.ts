@@ -1,5 +1,10 @@
 import { NextResponse } from "next/server";
-import { getProposal, listSignatures, insertSignature } from "@/lib/db/queries";
+import {
+  getProposal,
+  listSignatures,
+  insertSignature,
+  checkRateLimit,
+} from "@/lib/db/queries";
 import { isDatabaseConfigured } from "@/lib/db";
 import { addSignatureSchema } from "@/lib/validation";
 import { verifySubmittedSignature } from "@/lib/signature-verify";
@@ -75,7 +80,50 @@ export async function POST(
   }
   const parsed = bodyResult.data;
 
-  // Verify the signer is registered on the vault with the claimed kind
+  // Verify the signature cryptographically BEFORE making any RPC calls
+  const verifyResult = verifySubmittedSignature({
+    signerIdHex: parsed.signerIdHex,
+    signerKind: parsed.signerKind,
+    sigDataBase64: parsed.sigDataBase64,
+    payloadHashHex: proposal.payloadHashHex,
+  });
+
+  if (!verifyResult.valid) {
+    return NextResponse.json(
+      { error: "Signature verification failed", detail: verifyResult.error },
+      { status: 400 },
+    );
+  }
+
+  // Check for duplicate signature before RPC lookup
+  const existingSignatures = await listSignatures(proposalId);
+  const alreadySubmitted = existingSignatures.some(
+    (s) => s.signerIdHex === parsed.signerIdHex,
+  );
+  if (alreadySubmitted) {
+    return NextResponse.json(
+      { error: "Duplicate signature for this signer" },
+      { status: 409 },
+    );
+  }
+
+  // Rate-limit RPC-intensive signer verification per proposal
+  const rateCheck = await checkRateLimit(
+    "signature-signer-verify",
+    proposalId,
+    3,
+  );
+  if (!rateCheck.allowed) {
+    return NextResponse.json(
+      {
+        error: "Too many signature submissions for this proposal",
+        retryAfter: rateCheck.retryAfterSeconds,
+      },
+      { status: 429 },
+    );
+  }
+
+  // Verify the signer is registered on the vault via on-chain lookup
   const payloadJson = proposal.payloadJson as Record<string, unknown>;
   const feePayerPublicKey = payloadJson["feePayerPublicKey"] as string | undefined;
   if (!feePayerPublicKey) {
@@ -119,21 +167,6 @@ export async function POST(
       {
         error: `Signer kind mismatch: vault has ${registeredSigner.kind}, request claims ${parsed.signerKind}`,
       },
-      { status: 400 },
-    );
-  }
-
-  // Cryptographically verify the signature against the proposal's payload hash
-  const verifyResult = verifySubmittedSignature({
-    signerIdHex: parsed.signerIdHex,
-    signerKind: parsed.signerKind,
-    sigDataBase64: parsed.sigDataBase64,
-    payloadHashHex: proposal.payloadHashHex,
-  });
-
-  if (!verifyResult.valid) {
-    return NextResponse.json(
-      { error: "Signature verification failed", detail: verifyResult.error },
       { status: 400 },
     );
   }

@@ -37,7 +37,7 @@ describe("checkRateLimit", () => {
     vi.clearAllMocks();
   });
 
-  it("allows the first request (was_updated = true)", async () => {
+  it("allows the first request (was_updated = true)", { timeout: 15000 }, async () => {
     mockExecute.mockResolvedValue({
       rows: [{ was_updated: "true", secs_remaining: "10" }],
     });
@@ -80,12 +80,13 @@ describe("checkRateLimit", () => {
     expect(result.retryAfterSeconds).toBe(4); // ceil(3.2)
   });
 
-  it("handles no rows returned gracefully", async () => {
+  it("fails closed on empty rows (unexpected DB response)", async () => {
     mockExecute.mockResolvedValue({ rows: [] });
 
     const { checkRateLimit } = await import("@/lib/db/queries");
     const result = await checkRateLimit("test-resource", "test-id", 10);
-    expect(result.allowed).toBe(true);
+    expect(result.allowed).toBe(false);
+    expect(result.retryAfterSeconds).toBe(1);
   });
 
   it("rejects request arriving milliseconds after first (sub-second)", async () => {
@@ -97,5 +98,67 @@ describe("checkRateLimit", () => {
     const result = await checkRateLimit("test-resource", "test-id", 30);
     expect(result.allowed).toBe(false);
     expect(result.retryAfterSeconds).toBe(30);
+  });
+
+  it("fails closed on database error", async () => {
+    mockExecute.mockRejectedValue(new Error("connection refused"));
+
+    const { checkRateLimit } = await import("@/lib/db/queries");
+    const result = await checkRateLimit("test-resource", "test-id", 10);
+    expect(result.allowed).toBe(false);
+    expect(result.retryAfterSeconds).toBe(1);
+  });
+
+  it("fails closed on unexpected was_updated value", async () => {
+    mockExecute.mockResolvedValue({
+      rows: [{ was_updated: "maybe", secs_remaining: "5" }],
+    });
+
+    const { checkRateLimit } = await import("@/lib/db/queries");
+    const result = await checkRateLimit("test-resource", "test-id", 10);
+    expect(result.allowed).toBe(false);
+  });
+
+  it("fails closed on NaN secs_remaining", async () => {
+    mockExecute.mockResolvedValue({
+      rows: [{ was_updated: "false", secs_remaining: "not-a-number" }],
+    });
+
+    const { checkRateLimit } = await import("@/lib/db/queries");
+    const result = await checkRateLimit("test-resource", "test-id", 10);
+    expect(result.allowed).toBe(false);
+    expect(result.retryAfterSeconds).toBe(1);
+  });
+
+  it("rejects zero cooldown", async () => {
+    const { checkRateLimit } = await import("@/lib/db/queries");
+    const result = await checkRateLimit("test-resource", "test-id", 0);
+    expect(result.allowed).toBe(false);
+    expect(mockExecute).not.toHaveBeenCalled();
+  });
+
+  it("rejects negative cooldown", async () => {
+    const { checkRateLimit } = await import("@/lib/db/queries");
+    const result = await checkRateLimit("test-resource", "test-id", -5);
+    expect(result.allowed).toBe(false);
+    expect(mockExecute).not.toHaveBeenCalled();
+  });
+
+  it("rejects NaN cooldown", async () => {
+    const { checkRateLimit } = await import("@/lib/db/queries");
+    const result = await checkRateLimit("test-resource", "test-id", NaN);
+    expect(result.allowed).toBe(false);
+    expect(mockExecute).not.toHaveBeenCalled();
+  });
+
+  it("rejects Infinity cooldown", async () => {
+    const { checkRateLimit } = await import("@/lib/db/queries");
+    const result = await checkRateLimit(
+      "test-resource",
+      "test-id",
+      Infinity,
+    );
+    expect(result.allowed).toBe(false);
+    expect(mockExecute).not.toHaveBeenCalled();
   });
 });

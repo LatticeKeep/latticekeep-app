@@ -32,6 +32,8 @@ const mockGetVault = vi.fn();
 const mockInsertProposal = vi.fn();
 const mockCheckRateLimit = vi.fn();
 const mockCountRecent = vi.fn();
+const mockListSignatures = vi.fn();
+const mockInsertSignature = vi.fn();
 
 const TEST_CONTRACT_ID =
   "CDPMUPPXH35FDY24TOUYAL5BVVGSNDAF6ZSZ2MKZUT2E5CJE525ITQQT";
@@ -57,7 +59,8 @@ function buildTransferArgs(
 vi.mock("@/lib/db/queries", () => ({
   getProposal: (...args: unknown[]) => mockGetProposal(...args),
   listProposals: vi.fn().mockResolvedValue([]),
-  listSignatures: vi.fn().mockResolvedValue([]),
+  listSignatures: (...args: unknown[]) => mockListSignatures(...args),
+  insertSignature: (...args: unknown[]) => mockInsertSignature(...args),
   updateProposalStatus: vi.fn(),
   updateProposalStatusAtomic: (...args: unknown[]) =>
     mockUpdateStatusAtomic(...args),
@@ -841,6 +844,8 @@ describe("transaction envelope verification", () => {
 describe("proposal PATCH route (mocked)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockCheckRateLimit.mockResolvedValue({ allowed: true, retryAfterSeconds: 0 });
+    mockListSignatures.mockResolvedValue([]);
   });
 
   async function callPatch(proposalId: string, body: unknown) {
@@ -1149,5 +1154,365 @@ describe("vault registration validation", () => {
       label: "Good Vault",
     });
     expect(result.success).toBe(true);
+  });
+});
+
+// ─── RPC rate-limiting on public endpoints ──────────────────────────
+
+describe("proposal GET rate-limited RPC", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockListSignatures.mockResolvedValue([]);
+    mockCheckRateLimit.mockResolvedValue({ allowed: true, retryAfterSeconds: 0 });
+  });
+
+  async function callGet(proposalId: string) {
+    const { GET } = await import("@/app/api/proposals/[proposalId]/route");
+    const request = new Request(`http://localhost/api/proposals/${proposalId}`);
+    return GET(request, { params: Promise.resolve({ proposalId }) });
+  }
+
+  it("skips RPC when rate limit is exhausted", async () => {
+    mockGetProposal.mockResolvedValue({
+      id: "test-id",
+      vaultId: TEST_CONTRACT_ID,
+      status: "collecting",
+      kind: "transfer",
+      payloadJson: {},
+      expirationLedger: 999999,
+    });
+    mockCheckRateLimit.mockResolvedValue({ allowed: false, retryAfterSeconds: 8 });
+
+    const res = await callGet("test-id");
+    expect(res.status).toBe(200);
+    expect(mockGetRpcServer).not.toHaveBeenCalled();
+  });
+
+  it("makes RPC call when rate limit allows", async () => {
+    mockGetProposal.mockResolvedValue({
+      id: "test-id",
+      vaultId: TEST_CONTRACT_ID,
+      status: "collecting",
+      kind: "transfer",
+      payloadJson: {},
+      expirationLedger: 999999,
+    });
+    mockCheckRateLimit.mockResolvedValue({ allowed: true, retryAfterSeconds: 0 });
+    mockGetRpcServer.mockReturnValue({
+      getLatestLedger: () => Promise.resolve({ sequence: 100 }),
+    });
+
+    const res = await callGet("test-id");
+    expect(res.status).toBe(200);
+    expect(mockGetRpcServer).toHaveBeenCalled();
+  });
+
+  it("does not RPC-check terminal proposals", async () => {
+    mockGetProposal.mockResolvedValue({
+      id: "test-id",
+      vaultId: TEST_CONTRACT_ID,
+      status: "submitted",
+      kind: "transfer",
+      payloadJson: {},
+      expirationLedger: 999999,
+    });
+
+    const res = await callGet("test-id");
+    expect(res.status).toBe(200);
+    expect(mockCheckRateLimit).not.toHaveBeenCalled();
+    expect(mockGetRpcServer).not.toHaveBeenCalled();
+  });
+});
+
+describe("proposal PATCH rate limiting", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockListSignatures.mockResolvedValue([]);
+  });
+
+  async function callPatch(proposalId: string, body: unknown) {
+    const { PATCH } = await import("@/app/api/proposals/[proposalId]/route");
+    const request = new Request("http://localhost/api/proposals/test", {
+      method: "PATCH",
+      body: JSON.stringify(body),
+      headers: { "content-type": "application/json" },
+    });
+    return PATCH(request, { params: Promise.resolve({ proposalId }) });
+  }
+
+  it("returns 429 when rate-limited", async () => {
+    mockGetProposal.mockResolvedValue({
+      id: "test-id",
+      vaultId: TEST_CONTRACT_ID,
+      status: "collecting",
+      kind: "transfer",
+      payloadJson: {},
+      expirationLedger: 999999,
+    });
+    mockCheckRateLimit.mockResolvedValue({ allowed: false, retryAfterSeconds: 4 });
+
+    const res = await callPatch("test-id", { txHash: "ab".repeat(32) });
+    expect(res.status).toBe(429);
+    const json = await res.json();
+    expect(json.retryAfter).toBe(4);
+    expect(mockGetRpcServer).not.toHaveBeenCalled();
+  });
+});
+
+// ─── Signature route: crypto-first, dedup, rate limit ───────────────
+
+describe("signature POST route security", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockListSignatures.mockResolvedValue([]);
+    mockCheckRateLimit.mockResolvedValue({ allowed: true, retryAfterSeconds: 0 });
+  });
+
+  async function callSignaturePost(proposalId: string, body: unknown) {
+    const { POST } = await import(
+      "@/app/api/proposals/[proposalId]/signatures/route"
+    );
+    const request = new Request(
+      `http://localhost/api/proposals/${proposalId}/signatures`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+        headers: { "content-type": "application/json" },
+      },
+    );
+    return POST(request, { params: Promise.resolve({ proposalId }) });
+  }
+
+  it("rejects invalid signature before RPC lookup", async () => {
+    const kp = generateEd25519Keypair();
+    const signerIdHex = toHex(kp.rawPublicKey());
+    const fakeSig = new Uint8Array(64).fill(0xff);
+
+    mockGetProposal.mockResolvedValue({
+      id: "test-id",
+      vaultId: TEST_CONTRACT_ID,
+      status: "collecting",
+      payloadHashHex: PAYLOAD_HASH_HEX,
+      payloadJson: { feePayerPublicKey: Keypair.random().publicKey() },
+    });
+
+    const res = await callSignaturePost("test-id", {
+      signerIdHex,
+      signerKind: SignerKind.Ed25519,
+      sigDataBase64: toBase64(fakeSig),
+      signedVia: "freighter",
+    });
+    expect(res.status).toBe(400);
+    expect(mockGetRpcServer).not.toHaveBeenCalled();
+  });
+
+  it("rejects duplicate signature before RPC lookup", async () => {
+    const kp = generateEd25519Keypair();
+    const signerIdHex = toHex(kp.rawPublicKey());
+    const sig = signEd25519(kp, PAYLOAD_HASH);
+
+    mockGetProposal.mockResolvedValue({
+      id: "test-id",
+      vaultId: TEST_CONTRACT_ID,
+      status: "collecting",
+      payloadHashHex: PAYLOAD_HASH_HEX,
+      payloadJson: { feePayerPublicKey: Keypair.random().publicKey() },
+    });
+    mockListSignatures.mockResolvedValue([
+      { signerIdHex, signerKind: SignerKind.Ed25519 },
+    ]);
+
+    const res = await callSignaturePost("test-id", {
+      signerIdHex,
+      signerKind: SignerKind.Ed25519,
+      sigDataBase64: toBase64(sig),
+      signedVia: "freighter",
+    });
+    expect(res.status).toBe(409);
+    expect(mockGetRpcServer).not.toHaveBeenCalled();
+  });
+
+  it("returns 429 when rate-limited", async () => {
+    const kp = generateEd25519Keypair();
+    const signerIdHex = toHex(kp.rawPublicKey());
+    const sig = signEd25519(kp, PAYLOAD_HASH);
+
+    mockGetProposal.mockResolvedValue({
+      id: "test-id",
+      vaultId: TEST_CONTRACT_ID,
+      status: "collecting",
+      payloadHashHex: PAYLOAD_HASH_HEX,
+      payloadJson: { feePayerPublicKey: Keypair.random().publicKey() },
+    });
+    mockCheckRateLimit.mockResolvedValue({ allowed: false, retryAfterSeconds: 2 });
+
+    const res = await callSignaturePost("test-id", {
+      signerIdHex,
+      signerKind: SignerKind.Ed25519,
+      sigDataBase64: toBase64(sig),
+      signedVia: "freighter",
+    });
+    expect(res.status).toBe(429);
+    expect(mockGetRpcServer).not.toHaveBeenCalled();
+  });
+
+  it("accepts valid signature from registered signer", async () => {
+    const kp = generateEd25519Keypair();
+    const signerIdHex = toHex(kp.rawPublicKey());
+    const sig = signEd25519(kp, PAYLOAD_HASH);
+    const feePayerKp = Keypair.random();
+
+    mockGetProposal.mockResolvedValue({
+      id: "test-id",
+      vaultId: TEST_CONTRACT_ID,
+      status: "collecting",
+      payloadHashHex: PAYLOAD_HASH_HEX,
+      payloadJson: { feePayerPublicKey: feePayerKp.publicKey() },
+    });
+    mockGetRpcServer.mockReturnValue({
+      getAccount: () => Promise.resolve({ sequenceNumber: () => "100" }),
+    });
+    vi.mocked(
+      (await import("@/lib/stellar")).getVaultClient,
+    ).mockReturnValue({
+      listSigners: () =>
+        Promise.resolve([
+          { id: kp.rawPublicKey(), kind: SignerKind.Ed25519 },
+        ]),
+    } as never);
+    mockInsertSignature.mockResolvedValue([
+      {
+        id: "sig-1",
+        proposalId: "test-id",
+        signerIdHex,
+        signerKind: SignerKind.Ed25519,
+        signedVia: "freighter",
+        createdAt: new Date(),
+      },
+    ]);
+
+    const res = await callSignaturePost("test-id", {
+      signerIdHex,
+      signerKind: SignerKind.Ed25519,
+      sigDataBase64: toBase64(sig),
+      signedVia: "freighter",
+    });
+    expect(res.status).toBe(201);
+  });
+});
+
+// ─── Rate-limit fail-closed behaviour ───────────────────────────────
+
+describe("rate-limit fail-closed behaviour", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockListSignatures.mockResolvedValue([]);
+  });
+
+  it("PATCH fails closed when rate-limit DB returns unexpected empty result", async () => {
+    mockGetProposal.mockResolvedValue({
+      id: "test-id",
+      vaultId: TEST_CONTRACT_ID,
+      status: "collecting",
+      kind: "transfer",
+      payloadJson: {},
+      expirationLedger: 999999,
+    });
+    mockCheckRateLimit.mockResolvedValue({ allowed: false, retryAfterSeconds: 1 });
+
+    const { PATCH } = await import("@/app/api/proposals/[proposalId]/route");
+    const request = new Request("http://localhost/api/proposals/test", {
+      method: "PATCH",
+      body: JSON.stringify({ txHash: "ab".repeat(32) }),
+      headers: { "content-type": "application/json" },
+    });
+    const res = await PATCH(request, {
+      params: Promise.resolve({ proposalId: "test-id" }),
+    });
+    expect(res.status).toBe(429);
+    expect(mockGetRpcServer).not.toHaveBeenCalled();
+  });
+});
+
+// ─── Exact Content-Type parsing ─────────────────────────────────────
+
+describe("exact Content-Type parsing", () => {
+  it("rejects application/jsonp", async () => {
+    const req = new Request("http://localhost/test", {
+      method: "POST",
+      body: JSON.stringify({ contractId: TEST_CONTRACT_ID, label: "Test" }),
+      headers: { "content-type": "application/jsonp" },
+    });
+    const result = await parseBody(req, registerVaultSchema);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain("Content-Type");
+  });
+
+  it("rejects application/json-malicious", async () => {
+    const req = new Request("http://localhost/test", {
+      method: "POST",
+      body: JSON.stringify({ contractId: TEST_CONTRACT_ID, label: "Test" }),
+      headers: { "content-type": "application/json-malicious" },
+    });
+    const result = await parseBody(req, registerVaultSchema);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain("Content-Type");
+  });
+
+  it("rejects text/plain even with json body", async () => {
+    const req = new Request("http://localhost/test", {
+      method: "POST",
+      body: JSON.stringify({ contractId: TEST_CONTRACT_ID, label: "Test" }),
+      headers: { "content-type": "text/plain" },
+    });
+    const result = await parseBody(req, registerVaultSchema);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain("Content-Type");
+  });
+
+  it("accepts application/json with charset=UTF-8 (uppercase)", async () => {
+    const req = new Request("http://localhost/test", {
+      method: "POST",
+      body: JSON.stringify({ contractId: TEST_CONTRACT_ID, label: "Test" }),
+      headers: { "content-type": "application/json; charset=UTF-8" },
+    });
+    const result = await parseBody(req, registerVaultSchema);
+    expect(result.ok).toBe(true);
+  });
+
+  it("rejects application/json with charset=latin1", async () => {
+    const req = new Request("http://localhost/test", {
+      method: "POST",
+      body: JSON.stringify({ contractId: TEST_CONTRACT_ID, label: "Test" }),
+      headers: { "content-type": "application/json; charset=latin1" },
+    });
+    const result = await parseBody(req, registerVaultSchema);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain("Content-Type");
+  });
+
+  it("rejects invalid UTF-8 inside syntactically valid JSON structure", async () => {
+    // Build bytes: {"label":"<0xC0><0xAF>","contractId":"C..."}
+    // 0xC0 0xAF is an overlong UTF-8 encoding — invalid per RFC 3629
+    const prefix = new TextEncoder().encode('{"label":"');
+    const invalidBytes = new Uint8Array([0xc0, 0xaf]);
+    const suffix = new TextEncoder().encode(
+      `","contractId":"${TEST_CONTRACT_ID}"}`,
+    );
+    const body = new Uint8Array(
+      prefix.length + invalidBytes.length + suffix.length,
+    );
+    body.set(prefix, 0);
+    body.set(invalidBytes, prefix.length);
+    body.set(suffix, prefix.length + invalidBytes.length);
+
+    const req = new Request("http://localhost/test", {
+      method: "POST",
+      body,
+      headers: { "content-type": "application/json" },
+    });
+    const result = await parseBody(req, registerVaultSchema);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain("UTF-8");
   });
 });
