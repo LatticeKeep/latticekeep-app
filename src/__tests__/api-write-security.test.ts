@@ -28,6 +28,9 @@ import { verifyProposalEnvelope } from "@/lib/tx-verify";
 const mockGetProposal = vi.fn();
 const mockUpdateStatusAtomic = vi.fn();
 const mockGetRpcServer = vi.fn();
+const mockGetVerifiedRpcServer = vi.fn(
+  () => Promise.resolve(mockGetRpcServer()),
+);
 const mockGetVault = vi.fn();
 const mockInsertProposal = vi.fn();
 const mockCheckRateLimit = vi.fn();
@@ -79,6 +82,7 @@ vi.mock("@/lib/db", () => ({
 
 vi.mock("@/lib/stellar", () => ({
   getRpcServer: () => mockGetRpcServer(),
+  getVerifiedRpcServer: () => mockGetVerifiedRpcServer(),
   getVaultClient: vi.fn((contractId: string) => ({
     buildTransferOperation: (
       destination: string,
@@ -1224,6 +1228,105 @@ describe("proposal GET rate-limited RPC", () => {
   });
 });
 
+describe("network verification blocks route operations", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockListSignatures.mockResolvedValue([]);
+    mockCheckRateLimit.mockResolvedValue({ allowed: true, retryAfterSeconds: 0 });
+  });
+
+  it("proposal GET returns stale data when getVerifiedRpcServer rejects", async () => {
+    mockGetVerifiedRpcServer.mockRejectedValueOnce(
+      new Error("RPC endpoint reports network mismatch"),
+    );
+
+    mockGetProposal.mockResolvedValue({
+      id: "test-id",
+      vaultId: TEST_CONTRACT_ID,
+      status: "collecting",
+      kind: "transfer",
+      payloadJson: {},
+      expirationLedger: 999999,
+    });
+
+    const { GET } = await import("@/app/api/proposals/[proposalId]/route");
+    const request = new Request("http://localhost/api/proposals/test-id");
+    const res = await GET(request, {
+      params: Promise.resolve({ proposalId: "test-id" }),
+    });
+    // GET catches RPC errors and returns stale status
+    expect(res.status).toBe(200);
+  });
+
+  it("proposal PATCH returns 502 when getVerifiedRpcServer rejects", async () => {
+    mockGetVerifiedRpcServer.mockRejectedValueOnce(
+      new Error("RPC endpoint reports network mismatch"),
+    );
+
+    mockGetProposal.mockResolvedValue({
+      id: "test-id",
+      vaultId: TEST_CONTRACT_ID,
+      status: "collecting",
+      kind: "transfer",
+      payloadJson: {},
+      expirationLedger: 999999,
+    });
+
+    const { PATCH } = await import("@/app/api/proposals/[proposalId]/route");
+    const body = JSON.stringify({ txHash: "ab".repeat(32) });
+    const request = new Request("http://localhost/api/proposals/test-id", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body,
+    });
+    const res = await PATCH(request, {
+      params: Promise.resolve({ proposalId: "test-id" }),
+    });
+    expect(res.status).toBe(502);
+  });
+
+  it("signature POST returns 502 when getVerifiedRpcServer rejects", async () => {
+    mockGetVerifiedRpcServer.mockRejectedValueOnce(
+      new Error("RPC endpoint reports network mismatch"),
+    );
+
+    const kp = generateEd25519Keypair();
+    const sig = signEd25519(kp, PAYLOAD_HASH);
+    const feePayerKp = Keypair.random();
+
+    mockGetProposal.mockResolvedValue({
+      id: "test-id",
+      vaultId: TEST_CONTRACT_ID,
+      status: "collecting",
+      payloadHashHex: PAYLOAD_HASH_HEX,
+      payloadJson: { feePayerPublicKey: feePayerKp.publicKey() },
+    });
+    mockListSignatures.mockResolvedValue([]);
+
+    const { POST } = await import(
+      "@/app/api/proposals/[proposalId]/signatures/route"
+    );
+    const body = JSON.stringify({
+      signerIdHex: toHex(kp.rawPublicKey()),
+      signerKind: SignerKind.Ed25519,
+      sigDataBase64: toBase64(sig),
+      signedVia: "freighter",
+    });
+    const request = new Request(
+      "http://localhost/api/proposals/test-id/signatures",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body,
+      },
+    );
+    const res = await POST(request, {
+      params: Promise.resolve({ proposalId: "test-id" }),
+    });
+    expect(res.status).toBe(502);
+  });
+});
+
 describe("proposal PATCH rate limiting", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -1512,6 +1615,65 @@ describe("signature POST route security", () => {
     );
     expect(signerVerifyCalls.length).toBe(1);
     expect(signerVerifyCalls[0]![1]).toBe(`test-id:${toHex(kpB.rawPublicKey())}`);
+  });
+
+  it("same-IP signers share the IP abuse gate cooldown", async () => {
+    // Two legitimate signers from the same IP: second is blocked by abuse gate
+    // This documents an intentional trade-off — the client receives retryAfter
+    mockCheckRateLimit
+      .mockResolvedValueOnce({ allowed: true, retryAfterSeconds: 0 })   // A: abuse gate OK
+      .mockResolvedValueOnce({ allowed: true, retryAfterSeconds: 0 })   // A: signer verify OK
+      .mockResolvedValueOnce({ allowed: false, retryAfterSeconds: 1.5 }); // B: abuse gate rejects
+
+    const kpA = generateEd25519Keypair();
+    const kpB = generateEd25519Keypair();
+    const feePayerKp = Keypair.random();
+
+    const proposalBase = {
+      id: "test-id",
+      vaultId: TEST_CONTRACT_ID,
+      status: "collecting" as const,
+      payloadHashHex: PAYLOAD_HASH_HEX,
+      payloadJson: { feePayerPublicKey: feePayerKp.publicKey() },
+    };
+    mockGetProposal.mockResolvedValue(proposalBase);
+    mockListSignatures.mockResolvedValue([]);
+    mockGetRpcServer.mockReturnValue({
+      getAccount: () => Promise.resolve({ sequenceNumber: () => "100" }),
+    });
+    vi.mocked(
+      (await import("@/lib/stellar")).getVaultClient,
+    ).mockReturnValue({
+      listSigners: () =>
+        Promise.resolve([
+          { id: kpA.rawPublicKey(), kind: SignerKind.Ed25519 },
+          { id: kpB.rawPublicKey(), kind: SignerKind.Ed25519 },
+        ]),
+    } as never);
+    mockInsertSignature.mockResolvedValue([
+      { id: "sig-a", proposalId: "test-id", signerIdHex: toHex(kpA.rawPublicKey()), signerKind: 0, signedVia: "freighter", createdAt: new Date() },
+    ]);
+
+    const sigA = signEd25519(kpA, PAYLOAD_HASH);
+    const resA = await callSignaturePost("test-id", {
+      signerIdHex: toHex(kpA.rawPublicKey()),
+      signerKind: SignerKind.Ed25519,
+      sigDataBase64: toBase64(sigA),
+      signedVia: "freighter",
+    }, { realIp: "10.0.0.1" });
+    expect(resA.status).toBe(201);
+
+    // Signer B from the same IP within the cooldown window
+    const sigB = signEd25519(kpB, PAYLOAD_HASH);
+    const resB = await callSignaturePost("test-id", {
+      signerIdHex: toHex(kpB.rawPublicKey()),
+      signerKind: SignerKind.Ed25519,
+      sigDataBase64: toBase64(sigB),
+      signedVia: "freighter",
+    }, { realIp: "10.0.0.1" });
+    expect(resB.status).toBe(429);
+    const bodyB = await resB.json();
+    expect(bodyB.retryAfter).toBe(1.5);
   });
 
   it("accepts valid signature from registered signer", async () => {

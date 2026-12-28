@@ -515,7 +515,7 @@ function RecoveryTab({ vaultId }: { vaultId: string }) {
 function EventsTab({ vaultId }: { vaultId: string }) {
   const [events, setEvents] = useState<IndexedEvent[]>([]);
   const [loading, setLoading] = useState(true);
-  const [syncing, setSyncing] = useState(false);
+  const [syncUnavailable, setSyncUnavailable] = useState(false);
 
   const loadEvents = useCallback(async () => {
     setLoading(true);
@@ -533,18 +533,18 @@ function EventsTab({ vaultId }: { vaultId: string }) {
   }, [vaultId]);
 
   useEffect(() => {
-    syncAndLoad();
+    loadAndCheckSync();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [vaultId]);
 
-  async function syncAndLoad() {
-    setSyncing(true);
+  async function loadAndCheckSync() {
     try {
-      await fetch(`/api/vaults/${vaultId}/sync`, { method: "POST" });
+      const res = await fetch(`/api/vaults/${vaultId}/sync`, { method: "POST" });
+      if (res.status === 403) {
+        setSyncUnavailable(true);
+      }
     } catch {
       // non-critical
-    } finally {
-      setSyncing(false);
     }
     await loadEvents();
   }
@@ -555,14 +555,21 @@ function EventsTab({ vaultId }: { vaultId: string }) {
     <div className="space-y-3">
       <div className="flex items-center justify-between">
         <h4 className="text-sm font-medium text-white">Indexed Events</h4>
-        <button
-          onClick={syncAndLoad}
-          disabled={syncing}
-          className="flex items-center gap-1 rounded-md border border-lattice-border px-2 py-1 text-xs text-lattice-muted hover:text-white disabled:opacity-50"
-        >
-          <RefreshCw className={`h-3 w-3 ${syncing ? "animate-spin" : ""}`} />
-          {syncing ? "Syncing..." : "Sync Now"}
-        </button>
+        {syncUnavailable ? (
+          <span className="flex items-center gap-1 rounded-md border border-lattice-border px-2 py-1 text-xs text-lattice-muted opacity-50" title="Manual sync is unavailable pending authentication">
+            <RefreshCw className="h-3 w-3" />
+            Sync Unavailable
+          </span>
+        ) : (
+          <button
+            onClick={loadAndCheckSync}
+            disabled={loading}
+            className="flex items-center gap-1 rounded-md border border-lattice-border px-2 py-1 text-xs text-lattice-muted hover:text-white disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
+            {loading ? "Loading..." : "Sync Now"}
+          </button>
+        )}
       </div>
 
       {events.length === 0 ? (

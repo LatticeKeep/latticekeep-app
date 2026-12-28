@@ -8,7 +8,7 @@ import {
 import { isDatabaseConfigured } from "@/lib/db";
 import { addSignatureSchema } from "@/lib/validation";
 import { verifySubmittedSignature } from "@/lib/signature-verify";
-import { getVaultClient, getRpcServer } from "@/lib/stellar";
+import { getVaultClient, getVerifiedRpcServer } from "@/lib/stellar";
 import { Account } from "@stellar/stellar-sdk";
 import { parseBody } from "@/lib/request-guard";
 import { getRequesterIp } from "@/lib/requester-ip";
@@ -155,7 +155,7 @@ export async function POST(
 
   let vaultSigners: Array<{ id: Uint8Array; kind: number }>;
   try {
-    const server = getRpcServer();
+    const server = await getVerifiedRpcServer();
     const accountInfo = await server.getAccount(feePayerPublicKey);
     const sourceAccount = new Account(feePayerPublicKey, accountInfo.sequenceNumber());
     const client = getVaultClient(proposal.vaultId);

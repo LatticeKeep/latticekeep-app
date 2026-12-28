@@ -64,7 +64,7 @@ graph TD
 | Crypto | `@noble/post-quantum` (ML-DSA), `@stellar/stellar-sdk` v17 (Ed25519) |
 | Database | PostgreSQL via Neon serverless + Drizzle ORM |
 | Styling | Tailwind CSS with custom `lattice-*` theme |
-| Testing | Vitest (186 tests) |
+| Testing | Vitest (195 tests) |
 | CI/CD | GitHub Actions + Vercel |
 
 ## API Routes
@@ -139,7 +139,7 @@ Reference `.env.example` for the full template:
 npm run dev        # Development server (port 3000)
 npm run typecheck  # TypeScript strict checking
 npm run lint       # ESLint
-npm test           # 186 tests (Vitest)
+npm test           # 195 tests (Vitest)
 npm run build      # Production build
 ```
 

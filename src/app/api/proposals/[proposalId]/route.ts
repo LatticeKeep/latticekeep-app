@@ -7,7 +7,7 @@ import {
   checkRateLimit,
 } from "@/lib/db/queries";
 import { isDatabaseConfigured } from "@/lib/db";
-import { getRpcServer } from "@/lib/stellar";
+import { getVerifiedRpcServer } from "@/lib/stellar";
 import { parseBody } from "@/lib/request-guard";
 import { verifyProposalEnvelope } from "@/lib/tx-verify";
 
@@ -49,7 +49,7 @@ export async function GET(
     );
     if (rateCheck.allowed) {
       try {
-        const server = getRpcServer();
+        const server = await getVerifiedRpcServer();
         const latest = await server.getLatestLedger();
         if (latest.sequence > proposal.expirationLedger) {
           const expired = await updateProposalStatusAtomic(
@@ -135,7 +135,7 @@ export async function PATCH(
 
   // Check expiration before verifying tx
   try {
-    const server = getRpcServer();
+    const server = await getVerifiedRpcServer();
     const latest = await server.getLatestLedger();
     if (latest.sequence > proposal.expirationLedger) {
       await updateProposalStatusAtomic(
@@ -161,7 +161,7 @@ export async function PATCH(
   };
 
   try {
-    const server = getRpcServer();
+    const server = await getVerifiedRpcServer();
     txResponse = (await server.getTransaction(txHash)) as typeof txResponse;
   } catch {
     return NextResponse.json(

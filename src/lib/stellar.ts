@@ -88,9 +88,19 @@ export function getRpcServer(): rpc.Server {
 }
 
 let networkVerified = false;
+let verificationPromise: Promise<void> | null = null;
 
-export async function verifyRpcNetwork(): Promise<void> {
-  if (networkVerified) return;
+export function verifyRpcNetwork(): Promise<void> {
+  if (networkVerified) return Promise.resolve();
+  if (!verificationPromise) {
+    verificationPromise = performNetworkVerification().finally(() => {
+      if (!networkVerified) verificationPromise = null;
+    });
+  }
+  return verificationPromise;
+}
+
+async function performNetworkVerification(): Promise<void> {
   const server = getRpcServer();
   let response: { passphrase?: string };
   try {
@@ -110,9 +120,15 @@ export async function verifyRpcNetwork(): Promise<void> {
   networkVerified = true;
 }
 
+export async function getVerifiedRpcServer(): Promise<rpc.Server> {
+  await verifyRpcNetwork();
+  return getRpcServer();
+}
+
 export function _resetCachedServer(): void {
   cachedServer = null;
   networkVerified = false;
+  verificationPromise = null;
 }
 
 export function getVerifierClient(): MlDsaVerifierClient {

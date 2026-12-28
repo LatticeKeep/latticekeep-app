@@ -207,4 +207,94 @@ describe("verifyRpcNetwork", () => {
     await verifyRpcNetwork();
     expect(mockGetNetwork).toHaveBeenCalledTimes(1);
   });
+
+  it("concurrent calls share the same verification promise", async () => {
+    process.env["NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE"] =
+      "Test SDF Network ; September 2015";
+    const mockGetNetwork = vi.fn().mockResolvedValue({
+      passphrase: "Test SDF Network ; September 2015",
+    });
+    mockCreateRpcServer.mockReturnValue({ getNetwork: mockGetNetwork });
+    const { verifyRpcNetwork } = await import("@/lib/stellar");
+    await Promise.all([
+      verifyRpcNetwork(),
+      verifyRpcNetwork(),
+      verifyRpcNetwork(),
+    ]);
+    expect(mockGetNetwork).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries after a failed verification", async () => {
+    process.env["NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE"] =
+      "Test SDF Network ; September 2015";
+    const mockGetNetwork = vi.fn()
+      .mockRejectedValueOnce(new Error("connection refused"))
+      .mockResolvedValueOnce({
+        passphrase: "Test SDF Network ; September 2015",
+      });
+    mockCreateRpcServer.mockReturnValue({ getNetwork: mockGetNetwork });
+    const { verifyRpcNetwork } = await import("@/lib/stellar");
+    await expect(verifyRpcNetwork()).rejects.toThrow(/getNetwork/);
+    await expect(verifyRpcNetwork()).resolves.toBeUndefined();
+    expect(mockGetNetwork).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("getVerifiedRpcServer", () => {
+  const originalEnv = { ...process.env };
+
+  beforeEach(() => {
+    vi.resetModules();
+    mockCreateRpcServer.mockClear();
+  });
+
+  afterEach(() => {
+    process.env = { ...originalEnv };
+  });
+
+  it("returns a server after successful verification", async () => {
+    process.env["NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE"] =
+      "Test SDF Network ; September 2015";
+    const mockServer = {
+      getNetwork: () =>
+        Promise.resolve({ passphrase: "Test SDF Network ; September 2015" }),
+    };
+    mockCreateRpcServer.mockReturnValue(mockServer);
+    const { getVerifiedRpcServer } = await import("@/lib/stellar");
+    const server = await getVerifiedRpcServer();
+    expect(server).toBe(mockServer);
+  });
+
+  it("rejects when network verification fails", async () => {
+    process.env["NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE"] =
+      "Test SDF Network ; September 2015";
+    mockCreateRpcServer.mockReturnValue({
+      getNetwork: () =>
+        Promise.resolve({
+          passphrase: "Public Global Stellar Network ; September 2015",
+        }),
+    });
+    const { getVerifiedRpcServer } = await import("@/lib/stellar");
+    await expect(getVerifiedRpcServer()).rejects.toThrow(/non-Testnet/);
+  });
+
+  it("concurrent getVerifiedRpcServer calls share one verification", async () => {
+    process.env["NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE"] =
+      "Test SDF Network ; September 2015";
+    const mockGetNetwork = vi.fn().mockResolvedValue({
+      passphrase: "Test SDF Network ; September 2015",
+    });
+    const mockServer = { getNetwork: mockGetNetwork };
+    mockCreateRpcServer.mockReturnValue(mockServer);
+    const { getVerifiedRpcServer } = await import("@/lib/stellar");
+    const [s1, s2, s3] = await Promise.all([
+      getVerifiedRpcServer(),
+      getVerifiedRpcServer(),
+      getVerifiedRpcServer(),
+    ]);
+    expect(s1).toBe(mockServer);
+    expect(s2).toBe(mockServer);
+    expect(s3).toBe(mockServer);
+    expect(mockGetNetwork).toHaveBeenCalledTimes(1);
+  });
 });
