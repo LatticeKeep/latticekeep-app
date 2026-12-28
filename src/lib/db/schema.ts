@@ -84,5 +84,20 @@ export type Proposal = typeof proposals.$inferSelect;
 export type NewProposal = typeof proposals.$inferInsert;
 export type PartialSignature = typeof partialSignatures.$inferSelect;
 export type NewPartialSignature = typeof partialSignatures.$inferInsert;
+export const rateLimits = pgTable(
+  "rate_limits",
+  {
+    resource: text("resource").notNull(),
+    identifier: text("identifier").notNull(),
+    lastActionAt: timestamp("last_action_at").notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("rate_limits_resource_identifier_idx").on(
+      table.resource,
+      table.identifier,
+    ),
+  ],
+);
+
 export type IndexedEvent = typeof indexedEvents.$inferSelect;
 export type NewIndexedEvent = typeof indexedEvents.$inferInsert;

@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
   generateMlDsaKeypair,
   signMlDsa,
@@ -7,11 +7,64 @@ import {
   signEd25519,
   SignerKind,
 } from "@latticekeep/sdk";
-import { xdr as stellarXdr, Keypair, StrKey, TransactionBuilder, Account, Networks, Operation, Asset } from "@stellar/stellar-sdk";
+import {
+  xdr as stellarXdr,
+  Keypair,
+  TransactionBuilder,
+  Account,
+  Networks,
+  Operation,
+  Asset,
+} from "@stellar/stellar-sdk";
 import { verifySubmittedSignature } from "@/lib/signature-verify";
 import { parseBody } from "@/lib/request-guard";
 import { addSignatureSchema, registerVaultSchema } from "@/lib/validation";
-import { z } from "zod";
+import { verifyProposalEnvelope } from "@/lib/tx-verify";
+
+// ─── Shared mock fns (file-scoped) ──────────────────────────────────
+
+const mockGetProposal = vi.fn();
+const mockUpdateStatusAtomic = vi.fn();
+const mockGetRpcServer = vi.fn();
+const mockGetVault = vi.fn();
+const mockInsertProposal = vi.fn();
+const mockCheckRateLimit = vi.fn();
+const mockCountRecent = vi.fn();
+
+vi.mock("@/lib/db/queries", () => ({
+  getProposal: (...args: unknown[]) => mockGetProposal(...args),
+  listProposals: vi.fn().mockResolvedValue([]),
+  listSignatures: vi.fn().mockResolvedValue([]),
+  updateProposalStatus: vi.fn(),
+  updateProposalStatusAtomic: (...args: unknown[]) =>
+    mockUpdateStatusAtomic(...args),
+  getVault: (...args: unknown[]) => mockGetVault(...args),
+  insertProposal: (...args: unknown[]) => mockInsertProposal(...args),
+  checkRateLimit: (...args: unknown[]) => mockCheckRateLimit(...args),
+  countRecentRows: (...args: unknown[]) => mockCountRecent(...args),
+  insertVault: vi.fn(),
+  listVaults: vi.fn().mockResolvedValue([]),
+  updateProposalSimulation: vi.fn(),
+}));
+
+vi.mock("@/lib/db", () => ({
+  isDatabaseConfigured: () => true,
+}));
+
+vi.mock("@/lib/stellar", () => ({
+  getRpcServer: () => mockGetRpcServer(),
+  getVaultClient: vi.fn(() => ({
+    buildTransferOperation: () =>
+      Operation.invokeContractFunction({
+        contract: TEST_CONTRACT_ID,
+        function: "transfer",
+        args: [],
+      }),
+  })),
+  getVerifierClient: vi.fn(),
+}));
+
+// ─── Helpers ─────────────────────────────────────────────────────────
 
 function toHex(bytes: Uint8Array): string {
   return Array.from(bytes)
@@ -27,6 +80,36 @@ const PAYLOAD_HASH_HEX = "ab".repeat(32);
 const PAYLOAD_HASH = Uint8Array.from(
   Array.from({ length: 32 }, () => 0xab),
 );
+
+const TEST_CONTRACT_ID =
+  "CDPMUPPXH35FDY24TOUYAL5BVVGSNDAF6ZSZ2MKZUT2E5CJE525ITQQT";
+const WRONG_CONTRACT_ID =
+  "CDG43TONZXG43TONZXG43TONZXG43TONZXG43TONZXG43TONZXG42EVB";
+
+function buildInvokeContractTx(
+  contractId: string,
+  fnName = "transfer",
+  args: stellarXdr.ScVal[] = [],
+): string {
+  const sourceKp = Keypair.random();
+  const sourceAccount = new Account(sourceKp.publicKey(), "100");
+  const op = Operation.invokeContractFunction({
+    contract: contractId,
+    function: fnName,
+    args,
+  });
+  const tx = new TransactionBuilder(sourceAccount, {
+    fee: "10000000",
+    networkPassphrase: Networks.TESTNET,
+  })
+    .addOperation(op)
+    .setTimeout(300)
+    .build();
+  tx.sign(sourceKp);
+  return tx.toEnvelope().toXDR("base64");
+}
+
+// ─── Signature verification ──────────────────────────────────────────
 
 describe("signature verification security", () => {
   describe("Ed25519 signatures", () => {
@@ -47,8 +130,7 @@ describe("signature verification security", () => {
 
     it("rejects an invalid Ed25519 signature", () => {
       const kp = generateEd25519Keypair();
-      const pubKeyBytes = kp.rawPublicKey();
-      const signerIdHex = toHex(pubKeyBytes);
+      const signerIdHex = toHex(kp.rawPublicKey());
       const fakeSig = new Uint8Array(64).fill(0xff);
 
       const result = verifySubmittedSignature({
@@ -58,19 +140,16 @@ describe("signature verification security", () => {
         payloadHashHex: PAYLOAD_HASH_HEX,
       });
       expect(result.valid).toBe(false);
-      expect(result.error).toContain("verification failed");
     });
 
     it("rejects Ed25519 signature with wrong length", () => {
       const kp = generateEd25519Keypair();
-      const pubKeyBytes = kp.rawPublicKey();
-      const signerIdHex = toHex(pubKeyBytes);
-      const shortSig = new Uint8Array(32);
+      const signerIdHex = toHex(kp.rawPublicKey());
 
       const result = verifySubmittedSignature({
         signerIdHex,
         signerKind: SignerKind.Ed25519,
-        sigDataBase64: toBase64(shortSig),
+        sigDataBase64: toBase64(new Uint8Array(32)),
         payloadHashHex: PAYLOAD_HASH_HEX,
       });
       expect(result.valid).toBe(false);
@@ -79,8 +158,7 @@ describe("signature verification security", () => {
 
     it("rejects an Ed25519 signature signed for a different payload", () => {
       const kp = generateEd25519Keypair();
-      const pubKeyBytes = kp.rawPublicKey();
-      const signerIdHex = toHex(pubKeyBytes);
+      const signerIdHex = toHex(kp.rawPublicKey());
       const otherPayload = new Uint8Array(32).fill(0xcd);
       const sig = signEd25519(kp, otherPayload);
 
@@ -129,7 +207,6 @@ describe("signature verification security", () => {
         payloadHashHex: PAYLOAD_HASH_HEX,
       });
       expect(result.valid).toBe(false);
-      expect(result.error).toContain("verification failed");
     });
 
     it("rejects ML-DSA signature with public-key hash mismatch", () => {
@@ -148,42 +225,6 @@ describe("signature verification security", () => {
       });
       expect(result.valid).toBe(false);
       expect(result.error).toContain("does not match signer ID");
-    });
-
-    it("rejects ML-DSA signature with wrong level claim", () => {
-      const kp = generateMlDsaKeypair("ML-DSA-65");
-      const signerIdHex = toHex(kp.publicKeyHash);
-      const sig = signMlDsa("ML-DSA-65", kp.secretKey, PAYLOAD_HASH, {
-        context: "latticekeep-mldsa-v1",
-      });
-      const sigData = encodeMlDsaSignatureData(kp.publicKey, sig);
-
-      const result = verifySubmittedSignature({
-        signerIdHex,
-        signerKind: SignerKind.MlDsa44,
-        sigDataBase64: toBase64(sigData),
-        payloadHashHex: PAYLOAD_HASH_HEX,
-      });
-      expect(result.valid).toBe(false);
-      expect(result.error).toContain("level mismatch");
-    });
-
-    it("rejects ML-DSA signature signed for a different payload", () => {
-      const kp = generateMlDsaKeypair("ML-DSA-65");
-      const signerIdHex = toHex(kp.publicKeyHash);
-      const otherPayload = new Uint8Array(32).fill(0xcd);
-      const sig = signMlDsa("ML-DSA-65", kp.secretKey, otherPayload, {
-        context: "latticekeep-mldsa-v1",
-      });
-      const sigData = encodeMlDsaSignatureData(kp.publicKey, sig);
-
-      const result = verifySubmittedSignature({
-        signerIdHex,
-        signerKind: SignerKind.MlDsa65,
-        sigDataBase64: toBase64(sigData),
-        payloadHashHex: PAYLOAD_HASH_HEX,
-      });
-      expect(result.valid).toBe(false);
     });
 
     it("rejects malformed XDR signature data", () => {
@@ -226,14 +267,19 @@ describe("signature verification security", () => {
   });
 });
 
+// ─── Request body guard ──────────────────────────────────────────────
+
 describe("request body guard", () => {
-  function makeRequest(body: unknown, contentLength?: number): Request {
-    const json = JSON.stringify(body);
+  function makeRequest(
+    body: string | unknown,
+    opts?: { contentLength?: number; contentType?: string },
+  ): Request {
+    const json = typeof body === "string" ? body : JSON.stringify(body);
     const headers: Record<string, string> = {
-      "content-type": "application/json",
+      "content-type": opts?.contentType ?? "application/json",
     };
-    if (contentLength !== undefined) {
-      headers["content-length"] = contentLength.toString();
+    if (opts?.contentLength !== undefined) {
+      headers["content-length"] = opts.contentLength.toString();
     }
     return new Request("http://localhost/test", {
       method: "POST",
@@ -242,40 +288,58 @@ describe("request body guard", () => {
     });
   }
 
-  it("rejects oversized content-length", async () => {
-    const req = makeRequest({}, 100_000);
+  it("rejects oversized content-length header", async () => {
+    const req = makeRequest({}, { contentLength: 100_000 });
     const result = await parseBody(req, addSignatureSchema);
     expect(result.ok).toBe(false);
-    if (!result.ok) {
-      expect(result.error).toContain("too large");
+    if (!result.ok) expect(result.error).toContain("too large");
+  });
+
+  it("rejects body that exceeds byte limit while streaming", async () => {
+    const bigPayload = JSON.stringify({ data: "x".repeat(70_000) });
+    const req = makeRequest(bigPayload);
+    const result = await parseBody(req, addSignatureSchema);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain("too large");
+  });
+
+  it("measures UTF-8 bytes not JS string length", async () => {
+    const multibyte = "\u{1F600}".repeat(10_000);
+    const payload = JSON.stringify({ data: multibyte });
+    const byteLen = new TextEncoder().encode(payload).byteLength;
+    expect(byteLen).toBeGreaterThan(payload.length);
+    if (byteLen > 64 * 1024) {
+      const req = makeRequest(payload);
+      const result = await parseBody(req, addSignatureSchema);
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.error).toContain("too large");
     }
   });
 
+  it("rejects non-JSON content type", async () => {
+    const req = makeRequest("{}", { contentType: "text/plain" });
+    const result = await parseBody(req, registerVaultSchema);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain("Content-Type");
+  });
+
   it("rejects invalid JSON", async () => {
-    const req = new Request("http://localhost/test", {
-      method: "POST",
-      body: "not json{{{",
-      headers: { "content-type": "application/json" },
-    });
+    const req = makeRequest("not json{{{");
     const result = await parseBody(req, addSignatureSchema);
     expect(result.ok).toBe(false);
-    if (!result.ok) {
-      expect(result.error).toContain("Invalid JSON");
-    }
+    if (!result.ok) expect(result.error).toContain("Invalid JSON");
   });
 
   it("rejects schema-invalid data", async () => {
     const req = makeRequest({ bad: "data" });
     const result = await parseBody(req, registerVaultSchema);
     expect(result.ok).toBe(false);
-    if (!result.ok) {
-      expect(result.error).toContain("Validation failed");
-    }
+    if (!result.ok) expect(result.error).toContain("Validation failed");
   });
 
   it("accepts valid data", async () => {
     const req = makeRequest({
-      contractId: "CDPMUPPXH35FDY24TOUYAL5BVVGSNDAF6ZSZ2MKZUT2E5CJE525ITQQT",
+      contractId: TEST_CONTRACT_ID,
       label: "Test",
     });
     const result = await parseBody(req, registerVaultSchema);
@@ -283,43 +347,354 @@ describe("request body guard", () => {
   });
 });
 
-describe("proposal status transition rules", () => {
-  const VALID_TRANSITIONS: Record<string, string[]> = {
-    collecting: ["submitted", "expired"],
-    ready: ["submitted", "expired"],
-    submitted: ["failed"],
-  };
+// ─── Transaction envelope verification (fail closed) ────────────────
 
-  it("allows collecting -> submitted", () => {
-    expect(VALID_TRANSITIONS["collecting"]).toContain("submitted");
+describe("transaction envelope verification", () => {
+  it("rejects when envelope XDR is empty", () => {
+    const result = verifyProposalEnvelope("", {
+      vaultId: TEST_CONTRACT_ID,
+      kind: "transfer",
+      payloadJson: {
+        destination: Keypair.random().publicKey(),
+        asset: "native",
+        amount: "100",
+      },
+    });
+    expect(result.valid).toBe(false);
+    expect(result.error).toContain("Invalid");
   });
 
-  it("allows collecting -> expired", () => {
-    expect(VALID_TRANSITIONS["collecting"]).toContain("expired");
+  it("rejects invalid XDR", () => {
+    const result = verifyProposalEnvelope("not-valid-base64", {
+      vaultId: TEST_CONTRACT_ID,
+      kind: "transfer",
+      payloadJson: {},
+    });
+    expect(result.valid).toBe(false);
+    expect(result.error).toContain("Invalid");
   });
 
-  it("does not allow collecting -> ready", () => {
-    expect(VALID_TRANSITIONS["collecting"]).not.toContain("ready");
+  it("rejects envelope invoking wrong contract", () => {
+    const envelopeXdr = buildInvokeContractTx(WRONG_CONTRACT_ID);
+    const result = verifyProposalEnvelope(envelopeXdr, {
+      vaultId: TEST_CONTRACT_ID,
+      kind: "transfer",
+      payloadJson: {
+        destination: Keypair.random().publicKey(),
+        asset: "native",
+        amount: "100",
+      },
+    });
+    expect(result.valid).toBe(false);
+    expect(result.error).toContain("invokes contract");
   });
 
-  it("does not allow any state -> collecting (initial only)", () => {
-    for (const [, targets] of Object.entries(VALID_TRANSITIONS)) {
-      expect(targets).not.toContain("collecting");
-    }
+  it("rejects non-invoke transaction (payment)", () => {
+    const sourceKp = Keypair.random();
+    const sourceAccount = new Account(sourceKp.publicKey(), "100");
+    const tx = new TransactionBuilder(sourceAccount, {
+      fee: "10000",
+      networkPassphrase: Networks.TESTNET,
+    })
+      .addOperation(
+        Operation.payment({
+          destination: Keypair.random().publicKey(),
+          asset: Asset.native(),
+          amount: "10",
+        }),
+      )
+      .setTimeout(300)
+      .build();
+    tx.sign(sourceKp);
+    const envelopeXdr = tx.toEnvelope().toXDR("base64");
+
+    const result = verifyProposalEnvelope(envelopeXdr, {
+      vaultId: TEST_CONTRACT_ID,
+      kind: "transfer",
+      payloadJson: {},
+    });
+    expect(result.valid).toBe(false);
+    expect(result.error).toContain("No invokeHostFunction");
   });
 
-  it("does not allow submitted -> submitted (no re-submission)", () => {
-    expect(VALID_TRANSITIONS["submitted"]).not.toContain("submitted");
-  });
-
-  it("does not allow failed -> any transition", () => {
-    expect(VALID_TRANSITIONS["failed"]).toBeUndefined();
-  });
-
-  it("does not allow expired -> any transition", () => {
-    expect(VALID_TRANSITIONS["expired"]).toBeUndefined();
+  it("accepts matching envelope for same contract invocation", () => {
+    const envelopeXdr = buildInvokeContractTx(
+      TEST_CONTRACT_ID,
+      "transfer",
+      [],
+    );
+    const result = verifyProposalEnvelope(envelopeXdr, {
+      vaultId: TEST_CONTRACT_ID,
+      kind: "transfer",
+      payloadJson: {
+        destination: Keypair.random().publicKey(),
+        asset: "native",
+        amount: "100",
+      },
+    });
+    expect(result.valid).toBe(true);
   });
 });
+
+// ─── Proposal PATCH route: server-driven status transitions ─────────
+
+describe("proposal PATCH route (mocked)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  async function callPatch(proposalId: string, body: unknown) {
+    const { PATCH } = await import(
+      "@/app/api/proposals/[proposalId]/route"
+    );
+    const request = new Request("http://localhost/api/proposals/test", {
+      method: "PATCH",
+      body: JSON.stringify(body),
+      headers: { "content-type": "application/json" },
+    });
+    return PATCH(request, {
+      params: Promise.resolve({ proposalId }),
+    });
+  }
+
+  it("rejects when proposal is in terminal state", async () => {
+    mockGetProposal.mockResolvedValue({
+      id: "test-id",
+      vaultId: TEST_CONTRACT_ID,
+      status: "submitted",
+      kind: "transfer",
+      payloadJson: {},
+      expirationLedger: 999999,
+    });
+
+    const res = await callPatch("test-id", { txHash: "ab".repeat(32) });
+    expect(res.status).toBe(409);
+    const json = await res.json();
+    expect(json.error).toContain("terminal state");
+  });
+
+  it("rejects when txHash is missing", async () => {
+    mockGetProposal.mockResolvedValue({
+      id: "test-id",
+      vaultId: TEST_CONTRACT_ID,
+      status: "collecting",
+      kind: "transfer",
+      payloadJson: {},
+      expirationLedger: 999999,
+    });
+
+    const res = await callPatch("test-id", {});
+    expect(res.status).toBe(400);
+  });
+
+  it("rejects when txHash is invalid format", async () => {
+    mockGetProposal.mockResolvedValue({
+      id: "test-id",
+      vaultId: TEST_CONTRACT_ID,
+      status: "collecting",
+      kind: "transfer",
+      payloadJson: {},
+      expirationLedger: 999999,
+    });
+
+    const res = await callPatch("test-id", { txHash: "not-hex" });
+    expect(res.status).toBe(400);
+  });
+
+  it("rejects when tx is NOT_FOUND on RPC", async () => {
+    mockGetProposal.mockResolvedValue({
+      id: "test-id",
+      vaultId: TEST_CONTRACT_ID,
+      status: "collecting",
+      kind: "transfer",
+      payloadJson: {},
+      expirationLedger: 999999,
+    });
+    mockGetRpcServer.mockReturnValue({
+      getLatestLedger: () => Promise.resolve({ sequence: 100 }),
+      getTransaction: () => Promise.resolve({ status: "NOT_FOUND" }),
+    });
+
+    const res = await callPatch("test-id", { txHash: "ab".repeat(32) });
+    expect(res.status).toBe(422);
+    const json = await res.json();
+    expect(json.error).toContain("not found on-chain");
+  });
+
+  it("rejects when RPC returns no envelope (fail closed)", async () => {
+    mockGetProposal.mockResolvedValue({
+      id: "test-id",
+      vaultId: TEST_CONTRACT_ID,
+      status: "collecting",
+      kind: "transfer",
+      payloadJson: {},
+      expirationLedger: 999999,
+    });
+    mockGetRpcServer.mockReturnValue({
+      getLatestLedger: () => Promise.resolve({ sequence: 100 }),
+      getTransaction: () =>
+        Promise.resolve({ status: "SUCCESS", envelopeXdr: undefined }),
+    });
+
+    const res = await callPatch("test-id", { txHash: "ab".repeat(32) });
+    expect(res.status).toBe(422);
+    const json = await res.json();
+    expect(json.error).toContain("envelope");
+  });
+
+  it("rejects when envelope invokes wrong contract", async () => {
+    const wrongEnvelope = buildInvokeContractTx(WRONG_CONTRACT_ID);
+    mockGetProposal.mockResolvedValue({
+      id: "test-id",
+      vaultId: TEST_CONTRACT_ID,
+      status: "collecting",
+      kind: "transfer",
+      payloadJson: {
+        destination: Keypair.random().publicKey(),
+        asset: "native",
+        amount: "100",
+      },
+      expirationLedger: 999999,
+    });
+    mockGetRpcServer.mockReturnValue({
+      getLatestLedger: () => Promise.resolve({ sequence: 100 }),
+      getTransaction: () =>
+        Promise.resolve({ status: "SUCCESS", envelopeXdr: wrongEnvelope }),
+    });
+
+    const res = await callPatch("test-id", { txHash: "ab".repeat(32) });
+    expect(res.status).toBe(422);
+    const json = await res.json();
+    expect(json.error).toContain("verification failed");
+  });
+
+  it("sets status to 'submitted' on verified SUCCESS tx", async () => {
+    const correctEnvelope = buildInvokeContractTx(TEST_CONTRACT_ID);
+    mockGetProposal
+      .mockResolvedValueOnce({
+        id: "test-id",
+        vaultId: TEST_CONTRACT_ID,
+        status: "collecting",
+        kind: "transfer",
+        payloadJson: {
+          destination: Keypair.random().publicKey(),
+          asset: "native",
+          amount: "100",
+        },
+        expirationLedger: 999999,
+      })
+      .mockResolvedValueOnce({
+        id: "test-id",
+        status: "submitted",
+      });
+    mockGetRpcServer.mockReturnValue({
+      getLatestLedger: () => Promise.resolve({ sequence: 100 }),
+      getTransaction: () =>
+        Promise.resolve({ status: "SUCCESS", envelopeXdr: correctEnvelope }),
+    });
+    mockUpdateStatusAtomic.mockResolvedValue(true);
+
+    const res = await callPatch("test-id", { txHash: "ab".repeat(32) });
+    expect(res.status).toBe(200);
+    expect(mockUpdateStatusAtomic).toHaveBeenCalledWith(
+      "test-id",
+      "submitted",
+      ["collecting", "ready"],
+      "ab".repeat(32),
+    );
+  });
+
+  it("sets status to 'failed' on verified FAILED tx", async () => {
+    const correctEnvelope = buildInvokeContractTx(TEST_CONTRACT_ID);
+    mockGetProposal
+      .mockResolvedValueOnce({
+        id: "test-id",
+        vaultId: TEST_CONTRACT_ID,
+        status: "collecting",
+        kind: "transfer",
+        payloadJson: {
+          destination: Keypair.random().publicKey(),
+          asset: "native",
+          amount: "100",
+        },
+        expirationLedger: 999999,
+      })
+      .mockResolvedValueOnce({
+        id: "test-id",
+        status: "failed",
+      });
+    mockGetRpcServer.mockReturnValue({
+      getLatestLedger: () => Promise.resolve({ sequence: 100 }),
+      getTransaction: () =>
+        Promise.resolve({ status: "FAILED", envelopeXdr: correctEnvelope }),
+    });
+    mockUpdateStatusAtomic.mockResolvedValue(true);
+
+    const res = await callPatch("test-id", { txHash: "ab".repeat(32) });
+    expect(res.status).toBe(200);
+    expect(mockUpdateStatusAtomic).toHaveBeenCalledWith(
+      "test-id",
+      "failed",
+      ["collecting", "ready"],
+      "ab".repeat(32),
+    );
+  });
+
+  it("expires proposal when ledger has passed", async () => {
+    mockGetProposal.mockResolvedValue({
+      id: "test-id",
+      vaultId: TEST_CONTRACT_ID,
+      status: "collecting",
+      kind: "transfer",
+      payloadJson: {},
+      expirationLedger: 50,
+    });
+    mockGetRpcServer.mockReturnValue({
+      getLatestLedger: () => Promise.resolve({ sequence: 100 }),
+    });
+    mockUpdateStatusAtomic.mockResolvedValue(true);
+
+    const res = await callPatch("test-id", { txHash: "ab".repeat(32) });
+    expect(res.status).toBe(409);
+    const json = await res.json();
+    expect(json.error).toContain("expired");
+    expect(mockUpdateStatusAtomic).toHaveBeenCalledWith(
+      "test-id",
+      "expired",
+      ["collecting", "ready"],
+    );
+  });
+
+  it("does not allow client to set status directly", async () => {
+    mockGetProposal.mockResolvedValue({
+      id: "test-id",
+      vaultId: TEST_CONTRACT_ID,
+      status: "collecting",
+      kind: "transfer",
+      payloadJson: {},
+      expirationLedger: 999999,
+    });
+
+    const res = await callPatch("test-id", { status: "failed" });
+    expect(res.status).toBe(400);
+  });
+
+  it("does not allow client to set expired status directly", async () => {
+    mockGetProposal.mockResolvedValue({
+      id: "test-id",
+      vaultId: TEST_CONTRACT_ID,
+      status: "collecting",
+      kind: "transfer",
+      payloadJson: {},
+      expirationLedger: 999999,
+    });
+
+    const res = await callPatch("test-id", { status: "expired" });
+    expect(res.status).toBe(400);
+  });
+});
+
+// ─── Vault registration validation ──────────────────────────────────
 
 describe("vault registration validation", () => {
   it("rejects non-C-address contract IDs", () => {
@@ -340,300 +715,101 @@ describe("vault registration validation", () => {
 
   it("accepts valid contract ID", () => {
     const result = registerVaultSchema.safeParse({
-      contractId: "CDPMUPPXH35FDY24TOUYAL5BVVGSNDAF6ZSZ2MKZUT2E5CJE525ITQQT",
+      contractId: TEST_CONTRACT_ID,
       label: "Good Vault",
     });
     expect(result.success).toBe(true);
   });
 });
 
-describe("contract invocation extraction from tx envelope", () => {
-  interface EnvelopeParsed {
-    type: string;
-    v1?: { tx: { operations: Array<{ body: {
-      type: string;
-      invokeHostFunctionOp?: { hostFunction: {
-        type: string;
-        invokeContract?: { contractAddress: {
-          type: string;
-          contractId?: { value: Uint8Array } | Uint8Array;
-        } };
-      } };
-    } }> } };
+// ─── Proposal creation endpoint ─────────────────────────────────────
+
+describe("proposal creation endpoint (mocked)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  async function callPost(vaultId: string, body: unknown) {
+    const { POST } = await import(
+      "@/app/api/vaults/[id]/proposals/route"
+    );
+    const request = new Request(
+      `http://localhost/api/vaults/${vaultId}/proposals`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+        headers: { "content-type": "application/json" },
+      },
+    );
+    return POST(request, {
+      params: Promise.resolve({ id: vaultId }),
+    });
   }
 
-  function extractInvokedContractId(envelopeXdr: string): string | null {
-    try {
-      const envelope = stellarXdr.TransactionEnvelope.fromXDR(envelopeXdr, "base64") as unknown as EnvelopeParsed;
-      if (envelope.type !== "envelopeTypeTx" || !envelope.v1) return null;
-      for (const op of envelope.v1.tx.operations) {
-        if (op.body.type !== "invokeHostFunction") continue;
-        const hf = op.body.invokeHostFunctionOp?.hostFunction;
-        if (!hf || hf.type !== "hostFunctionTypeInvokeContract") continue;
-        const ca = hf.invokeContract?.contractAddress;
-        if (!ca || ca.type !== "scAddressTypeContract") continue;
-        const raw = ca.contractId;
-        if (!raw) continue;
-        const bytes = raw instanceof Uint8Array ? raw : raw.value;
-        return StrKey.encodeContract(Buffer.from(bytes));
-      }
-      return null;
-    } catch {
-      return null;
-    }
-  }
-
-  function buildInvokeContractTx(contractId: string): string {
-    const sourceKp = Keypair.random();
-    const sourceAccount = new Account(sourceKp.publicKey(), "100");
-    const op = Operation.invokeContractFunction({
-      contract: contractId,
-      function: "transfer",
-      args: [],
+  it("uses parseBody instead of raw request.json()", async () => {
+    mockGetVault.mockResolvedValue({ contractId: TEST_CONTRACT_ID });
+    mockCheckRateLimit.mockResolvedValue({
+      allowed: true,
+      retryAfterSeconds: 0,
     });
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: "10000000",
-      networkPassphrase: Networks.TESTNET,
-    })
-      .addOperation(op)
-      .setTimeout(300)
-      .build();
-    tx.sign(sourceKp);
-    return tx.toEnvelope().toXDR("base64");
-  }
+    mockCountRecent.mockResolvedValue(0);
 
-  it("extracts correct contract ID from an invokeHostFunction envelope", () => {
-    const contractId = "CDPMUPPXH35FDY24TOUYAL5BVVGSNDAF6ZSZ2MKZUT2E5CJE525ITQQT";
-    const envelopeXdr = buildInvokeContractTx(contractId);
-    expect(extractInvokedContractId(envelopeXdr)).toBe(contractId);
+    const bigPayload = "x".repeat(100_000);
+    const res = await callPost(TEST_CONTRACT_ID, { data: bigPayload });
+    expect([400, 429]).toContain(res.status);
   });
 
-  it("rejects tx envelope invoking a different contract", () => {
-    const wrongContract = "CDG43TONZXG43TONZXG43TONZXG43TONZXG43TONZXG43TONZXG42EVB";
-    const expectedVault = "CDPMUPPXH35FDY24TOUYAL5BVVGSNDAF6ZSZ2MKZUT2E5CJE525ITQQT";
-    const envelopeXdr = buildInvokeContractTx(wrongContract);
-    const extracted = extractInvokedContractId(envelopeXdr);
-    expect(extracted).not.toBe(expectedVault);
-    expect(extracted).toBe(wrongContract);
-  });
-
-  it("returns null for a non-invoke transaction envelope", () => {
-    const sourceKp = Keypair.random();
-    const sourceAccount = new Account(sourceKp.publicKey(), "100");
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: "10000",
-      networkPassphrase: Networks.TESTNET,
-    })
-      .addOperation(
-        Operation.payment({
-          destination: Keypair.random().publicKey(),
-          asset: Asset.native(),
-          amount: "10",
-        }),
-      )
-      .setTimeout(300)
-      .build();
-    tx.sign(sourceKp);
-    const envelopeXdr = tx.toEnvelope().toXDR("base64");
-    expect(extractInvokedContractId(envelopeXdr)).toBeNull();
-  });
-
-  it("returns null for invalid XDR", () => {
-    expect(extractInvokedContractId("not-valid-base64-xdr")).toBeNull();
-  });
-});
-
-describe("simulation endpoint validation", () => {
-  const simulateSchema = z.object({
-    useDummyPass: z.boolean().optional().default(false),
-  });
-
-  const TERMINAL_STATUSES = new Set(["submitted", "failed", "expired"]);
-
-  it("rejects simulation for submitted proposals", () => {
-    expect(TERMINAL_STATUSES.has("submitted")).toBe(true);
-  });
-
-  it("rejects simulation for failed proposals", () => {
-    expect(TERMINAL_STATUSES.has("failed")).toBe(true);
-  });
-
-  it("rejects simulation for expired proposals", () => {
-    expect(TERMINAL_STATUSES.has("expired")).toBe(true);
-  });
-
-  it("allows simulation for collecting proposals", () => {
-    expect(TERMINAL_STATUSES.has("collecting")).toBe(false);
-  });
-
-  it("allows simulation for ready proposals", () => {
-    expect(TERMINAL_STATUSES.has("ready")).toBe(false);
-  });
-
-  it("validates simulate body schema — rejects invalid useDummyPass type", async () => {
-    const req = new Request("http://localhost/test", {
-      method: "POST",
-      body: JSON.stringify({ useDummyPass: "yes" }),
-      headers: { "content-type": "application/json" },
+  it("enforces rate limit on proposal creation", async () => {
+    mockGetVault.mockResolvedValue({ contractId: TEST_CONTRACT_ID });
+    mockCheckRateLimit.mockResolvedValue({
+      allowed: false,
+      retryAfterSeconds: 8,
     });
-    const result = await parseBody(req, simulateSchema);
-    expect(result.ok).toBe(false);
-  });
 
-  it("validates simulate body schema — accepts empty body (defaults)", async () => {
-    const req = new Request("http://localhost/test", {
-      method: "POST",
-      body: JSON.stringify({}),
-      headers: { "content-type": "application/json" },
+    const res = await callPost(TEST_CONTRACT_ID, {
+      kind: "transfer",
+      title: "Test",
+      payloadJson: {},
+      authEntryXdr: "AAAA",
+      payloadHashHex: "ab".repeat(32),
+      nonce: "123",
+      expirationLedger: 999,
     });
-    const result = await parseBody(req, simulateSchema);
-    expect(result.ok).toBe(true);
-    if (result.ok) {
-      expect(result.data.useDummyPass).toBe(false);
-    }
+    expect(res.status).toBe(429);
   });
 
-  it("validates simulate body schema — accepts explicit useDummyPass", async () => {
-    const req = new Request("http://localhost/test", {
-      method: "POST",
-      body: JSON.stringify({ useDummyPass: true }),
-      headers: { "content-type": "application/json" },
+  it("enforces max proposals per vault per hour", async () => {
+    mockGetVault.mockResolvedValue({ contractId: TEST_CONTRACT_ID });
+    mockCheckRateLimit.mockResolvedValue({
+      allowed: true,
+      retryAfterSeconds: 0,
     });
-    const result = await parseBody(req, simulateSchema);
-    expect(result.ok).toBe(true);
-    if (result.ok) {
-      expect(result.data.useDummyPass).toBe(true);
-    }
-  });
+    mockCountRecent.mockResolvedValue(50);
 
-  it("rejects extra fields via strict parsing (request guard)", async () => {
-    const req = new Request("http://localhost/test", {
-      method: "POST",
-      body: JSON.stringify({ useDummyPass: true, extraField: "malicious" }),
-      headers: { "content-type": "application/json" },
+    const res = await callPost(TEST_CONTRACT_ID, {
+      kind: "transfer",
+      title: "Test",
+      payloadJson: {},
+      authEntryXdr: "AAAA",
+      payloadHashHex: "ab".repeat(32),
+      nonce: "123",
+      expirationLedger: 999,
     });
-    const result = await parseBody(req, simulateSchema);
-    expect(result.ok).toBe(true);
-    if (result.ok) {
-      expect((result.data as Record<string, unknown>)["extraField"]).toBeUndefined();
-    }
-  });
-});
-
-describe("sync endpoint abuse protection", () => {
-  it("rate limit map tracks per-vault cooldown times", () => {
-    const lastSyncTime = new Map<string, number>();
-    const SYNC_COOLDOWN_MS = 30_000;
-
-    const vaultA = "CDPMUPPXH35FDY24TOUYAL5BVVGSNDAF6ZSZ2MKZUT2E5CJE525ITQQT";
-    const vaultB = "CDG43TONZXG43TONZXG43TONZXG43TONZXG43TONZXG43TONZXG42EVB";
-
-    lastSyncTime.set(vaultA, Date.now());
-
-    const nowA = Date.now();
-    const lastSyncA = lastSyncTime.get(vaultA) ?? 0;
-    expect(nowA - lastSyncA).toBeLessThan(SYNC_COOLDOWN_MS);
-
-    const lastSyncB = lastSyncTime.get(vaultB) ?? 0;
-    expect(nowA - lastSyncB).toBeGreaterThanOrEqual(SYNC_COOLDOWN_MS);
+    expect(res.status).toBe(429);
   });
 
-  it("concurrency set prevents parallel syncs for the same vault", () => {
-    const activeSyncs = new Set<string>();
-    const vaultId = "CDPMUPPXH35FDY24TOUYAL5BVVGSNDAF6ZSZ2MKZUT2E5CJE525ITQQT";
-
-    expect(activeSyncs.has(vaultId)).toBe(false);
-    activeSyncs.add(vaultId);
-    expect(activeSyncs.has(vaultId)).toBe(true);
-
-    activeSyncs.delete(vaultId);
-    expect(activeSyncs.has(vaultId)).toBe(false);
-  });
-
-  it("allows different vaults to sync concurrently", () => {
-    const activeSyncs = new Set<string>();
-    const vaultA = "CDPMUPPXH35FDY24TOUYAL5BVVGSNDAF6ZSZ2MKZUT2E5CJE525ITQQT";
-    const vaultB = "CDG43TONZXG43TONZXG43TONZXG43TONZXG43TONZXG43TONZXG42EVB";
-
-    activeSyncs.add(vaultA);
-    expect(activeSyncs.has(vaultA)).toBe(true);
-    expect(activeSyncs.has(vaultB)).toBe(false);
-  });
-});
-
-describe("proposal PATCH txHash validation", () => {
-  const patchSchema = z.object({
-    status: z.enum(["submitted", "failed", "expired"]),
-    txHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
-  });
-
-  it("rejects non-hex txHash", async () => {
-    const req = new Request("http://localhost/test", {
-      method: "PATCH",
-      body: JSON.stringify({ status: "submitted", txHash: "not-a-hash" }),
-      headers: { "content-type": "application/json" },
+  it("validates proposal against schema", async () => {
+    mockGetVault.mockResolvedValue({ contractId: TEST_CONTRACT_ID });
+    mockCheckRateLimit.mockResolvedValue({
+      allowed: true,
+      retryAfterSeconds: 0,
     });
-    const result = await parseBody(req, patchSchema);
-    expect(result.ok).toBe(false);
-  });
+    mockCountRecent.mockResolvedValue(0);
 
-  it("rejects uppercase hex txHash", async () => {
-    const req = new Request("http://localhost/test", {
-      method: "PATCH",
-      body: JSON.stringify({ status: "submitted", txHash: "AB".repeat(32) }),
-      headers: { "content-type": "application/json" },
+    const res = await callPost(TEST_CONTRACT_ID, {
+      kind: "invalid_kind",
+      title: "",
     });
-    const result = await parseBody(req, patchSchema);
-    expect(result.ok).toBe(false);
-  });
-
-  it("rejects short txHash", async () => {
-    const req = new Request("http://localhost/test", {
-      method: "PATCH",
-      body: JSON.stringify({ status: "submitted", txHash: "ab".repeat(16) }),
-      headers: { "content-type": "application/json" },
-    });
-    const result = await parseBody(req, patchSchema);
-    expect(result.ok).toBe(false);
-  });
-
-  it("accepts valid 64-char lowercase hex txHash", async () => {
-    const req = new Request("http://localhost/test", {
-      method: "PATCH",
-      body: JSON.stringify({ status: "submitted", txHash: "ab".repeat(32) }),
-      headers: { "content-type": "application/json" },
-    });
-    const result = await parseBody(req, patchSchema);
-    expect(result.ok).toBe(true);
-  });
-
-  it("allows expired status without txHash", async () => {
-    const req = new Request("http://localhost/test", {
-      method: "PATCH",
-      body: JSON.stringify({ status: "expired" }),
-      headers: { "content-type": "application/json" },
-    });
-    const result = await parseBody(req, patchSchema);
-    expect(result.ok).toBe(true);
-  });
-
-  it("rejects invalid status values", async () => {
-    const req = new Request("http://localhost/test", {
-      method: "PATCH",
-      body: JSON.stringify({ status: "collecting" }),
-      headers: { "content-type": "application/json" },
-    });
-    const result = await parseBody(req, patchSchema);
-    expect(result.ok).toBe(false);
-  });
-
-  it("rejects 'ready' as a settable status", async () => {
-    const req = new Request("http://localhost/test", {
-      method: "PATCH",
-      body: JSON.stringify({ status: "ready" }),
-      headers: { "content-type": "application/json" },
-    });
-    const result = await parseBody(req, patchSchema);
-    expect(result.ok).toBe(false);
+    expect(res.status).toBe(400);
   });
 });

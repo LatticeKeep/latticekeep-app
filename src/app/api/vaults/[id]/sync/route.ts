@@ -1,12 +1,10 @@
 import { NextResponse } from "next/server";
-import { getVault } from "@/lib/db/queries";
+import { getVault, checkRateLimit } from "@/lib/db/queries";
 import { isDatabaseConfigured } from "@/lib/db";
 import { contractIdSchema } from "@/lib/validation";
 import { syncVaultEvents } from "@/lib/sync-events";
 
-const SYNC_COOLDOWN_MS = 30_000;
-const lastSyncTime = new Map<string, number>();
-const activeSyncs = new Set<string>();
+const SYNC_COOLDOWN_SECONDS = 30;
 
 export async function POST(
   _request: Request,
@@ -35,26 +33,18 @@ export async function POST(
     return NextResponse.json({ error: "Vault not found" }, { status: 404 });
   }
 
-  const now = Date.now();
-  const lastSync = lastSyncTime.get(vaultId) ?? 0;
-  if (now - lastSync < SYNC_COOLDOWN_MS) {
-    const retryAfter = Math.ceil((SYNC_COOLDOWN_MS - (now - lastSync)) / 1000);
+  const rateCheck = await checkRateLimit("sync", vaultId, SYNC_COOLDOWN_SECONDS);
+  if (!rateCheck.allowed) {
     return NextResponse.json(
-      { error: "Sync rate limit exceeded", retryAfterSeconds: retryAfter },
+      {
+        error: "Sync rate limit exceeded",
+        retryAfterSeconds: rateCheck.retryAfterSeconds,
+      },
       { status: 429 },
     );
   }
 
-  if (activeSyncs.has(vaultId)) {
-    return NextResponse.json(
-      { error: "Sync already in progress for this vault" },
-      { status: 409 },
-    );
-  }
-
-  activeSyncs.add(vaultId);
   try {
-    lastSyncTime.set(vaultId, Date.now());
     const result = await syncVaultEvents(vaultId);
     return NextResponse.json({
       syncedLedger: result.latestLedger,
@@ -68,7 +58,5 @@ export async function POST(
       },
       { status: 500 },
     );
-  } finally {
-    activeSyncs.delete(vaultId);
   }
 }

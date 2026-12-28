@@ -1,10 +1,19 @@
 import { NextResponse } from "next/server";
-import { listVaults, insertVault, getVault } from "@/lib/db/queries";
+import {
+  listVaults,
+  insertVault,
+  getVault,
+  checkRateLimit,
+  countRecentRows,
+} from "@/lib/db/queries";
 import { isDatabaseConfigured } from "@/lib/db";
 import { registerVaultSchema } from "@/lib/validation";
 import { getVaultClient, getRpcServer } from "@/lib/stellar";
 import { Account } from "@stellar/stellar-sdk";
 import { parseBody } from "@/lib/request-guard";
+
+const VAULT_REGISTER_COOLDOWN_SECONDS = 30;
+const MAX_VAULTS_PER_HOUR = 20;
 
 export async function GET() {
   if (!isDatabaseConfigured()) {
@@ -35,7 +44,29 @@ export async function POST(request: Request) {
   }
   const { contractId, label } = bodyResult.data;
 
-  // Prevent duplicates
+  const rateCheck = await checkRateLimit(
+    "vault-register",
+    contractId,
+    VAULT_REGISTER_COOLDOWN_SECONDS,
+  );
+  if (!rateCheck.allowed) {
+    return NextResponse.json(
+      {
+        error: "Vault registration rate limit exceeded",
+        retryAfterSeconds: rateCheck.retryAfterSeconds,
+      },
+      { status: 429 },
+    );
+  }
+
+  const recentCount = await countRecentRows("vaults", "", "", 3600);
+  if (recentCount >= MAX_VAULTS_PER_HOUR) {
+    return NextResponse.json(
+      { error: "Too many vaults registered recently" },
+      { status: 429 },
+    );
+  }
+
   const existing = await getVault(contractId);
   if (existing) {
     return NextResponse.json(
@@ -44,7 +75,6 @@ export async function POST(request: Request) {
     );
   }
 
-  // Verify the contract exists on Testnet by querying its config
   let verifierId = "";
   try {
     const server = getRpcServer();

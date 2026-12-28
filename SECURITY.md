@@ -61,21 +61,26 @@ LatticeKeep implements CAP-87 hybrid post-quantum authentication:
 
 **Signature verification** — Submitted partial signatures are cryptographically verified server-side (Ed25519 and ML-DSA) against the proposal's payload hash and the vault's on-chain signer list before storage. Signature data is redacted from GET responses.
 
-**Proposal status transitions** — Server enforces a strict state machine (`collecting`→`submitted`|`expired`, `ready`→`submitted`|`expired`, `submitted`→`failed`). Transition to `submitted` requires a valid txHash verified on-chain (SUCCESS status + contract invocation matching the proposal's vault).
+**Proposal transaction verification (fail closed)** — Transition to `submitted` or `failed` requires a valid txHash verified on-chain. The server fetches the transaction from Soroban RPC, requires the envelope to be present and parseable, verifies the envelope type (V1 and fee-bump supported; V0 and unknown types rejected), extracts the contract invocation, and compares it against the canonical operation built from the proposal's stored `kind` and `payloadJson` via `buildOperationFromProposal`. The contract address, function name, and arguments must match exactly. Missing envelopes, unparseable XDR, wrong contract, or mismatched invocations are all rejected — the verification never falls through to acceptance.
 
-**Vault registration** — On-chain contract existence is verified via `getConfig()` before a vault is recorded. Duplicate registrations are rejected.
+**Server-driven status transitions** — The client cannot set terminal statuses (`submitted`, `failed`, `expired`) directly. `submitted` is derived from a verified SUCCESS transaction on Testnet. `failed` is derived from a verified FAILED transaction. `expired` is derived from authoritative ledger comparison (current ledger vs. proposal's `expirationLedger`). Unknown RPC results leave the proposal unverified. All status transitions use atomic conditional updates (WHERE on current status) to prevent race conditions.
 
-**Request protection** — All write endpoints validate request bodies with Zod schemas via a 64 KiB body-size guard.
+**Vault registration** — On-chain contract existence is verified via `getConfig()` before a vault is recorded. Duplicate registrations are rejected. Registration is rate-limited via persistent Postgres-backed rate limiting.
 
-**Sync endpoint** — Per-vault rate limit (30s cooldown) and per-vault concurrency lock prevent abuse and duplicate work.
+**Request protection** — All write endpoints validate request bodies with Zod schemas via a streaming body-size guard that enforces the 64 KiB limit on actual UTF-8 bytes while reading (not after buffering), and rejects non-JSON content types.
 
-**Simulation endpoint** — Validates request body, rejects simulation for proposals in terminal states (`submitted`/`failed`/`expired`), enforces per-proposal rate limit (5s cooldown). Note: simulation writes to the database (`lastSimJson` column) — this is intentional for caching, not a side-effect bug.
+**Rate limiting** — All write endpoints (vault registration, proposal creation, simulation, sync) are protected by persistent Postgres-backed rate limiting using atomic upsert operations. Per-vault and per-proposal cooldowns survive serverless cold starts and synchronize across instances. Proposal creation is additionally capped at 50 per vault per hour and vault registration at 20 per hour.
+
+**Sync endpoint** — Per-vault persistent rate limit (30s cooldown) prevents abuse.
+
+**Simulation endpoint** — Validates request body, rejects simulation for proposals in terminal states (`submitted`/`failed`/`expired`), enforces per-proposal persistent rate limit (5s cooldown).
+
+**Proposal creation** — Request bodies are validated via `parseBody` with the `createProposalSchema`. Rate-limited per vault with both a cooldown and an hourly cap.
 
 ### Known Limitations
 
-- **No authentication/authorization layer.** API routes are unauthenticated. Any caller who knows a proposal ID can add signatures, trigger simulations, or mark proposals. A future release should add wallet-based session auth.
-- **In-memory rate limits.** Sync and simulation rate limits use in-process `Map`/`Set` state. They reset on serverless cold starts and do not synchronize across instances. Persistent rate limiting requires external state (Redis or similar).
-- **Contract invocation check is best-effort.** The `extractInvokedContractId` helper parses the transaction envelope to verify the invoked contract matches the vault. If the envelope format is unexpected (e.g., wrapped in a fee-bump), the check is skipped rather than failing. A transaction with no extractable contract ID is accepted if its status is SUCCESS.
+- **No authentication/authorization layer.** API routes are unauthenticated. Freighter's `signMessage` API sends `SUBMIT_BLOB` to the browser extension; the internal signing format cannot be confirmed from the installed package to match SEP-53 (`Keypair.verifyMessage`). Until Freighter's blob-signing format is verified to follow SEP-53, server-side wallet challenge-response auth cannot be reliably implemented. Signature submissions remain self-authenticating via on-chain signer verification, but other write operations (vault registration, proposal creation) are protected only by rate limiting, not caller identity. A future release should confirm Freighter SEP-53 compatibility and add wallet-based session auth.
+- **Rate limiting is Postgres-backed but not infinitely scalable.** The rate limit mechanism uses atomic `INSERT ... ON CONFLICT` queries against Neon Postgres. This is reliable across serverless instances but adds a DB round-trip per protected request. Under extreme load, the rate limit table could become a hot row. This is acceptable for Testnet usage.
 - **No signature replay protection across proposals.** A valid signature for one proposal's payload hash is rejected if submitted against a different proposal (different payload hash), but the system does not track consumed signatures.
 - **Testnet only.** The RPC server is initialized with `allowMainnet: false`. Never deploy against Mainnet without a full audit.
 - **No third-party audit.** All cryptographic verification, XDR parsing, and state management code is unaudited.

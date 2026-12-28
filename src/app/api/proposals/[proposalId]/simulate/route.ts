@@ -1,6 +1,11 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { getProposal, listSignatures, updateProposalSimulation } from "@/lib/db/queries";
+import {
+  getProposal,
+  listSignatures,
+  updateProposalSimulation,
+  checkRateLimit,
+} from "@/lib/db/queries";
 import { isDatabaseConfigured } from "@/lib/db";
 import { getRpcServer, getVaultClient } from "@/lib/stellar";
 import { Account } from "@stellar/stellar-sdk";
@@ -13,9 +18,7 @@ const simulateSchema = z.object({
 });
 
 const TERMINAL_STATUSES = new Set(["submitted", "failed", "expired"]);
-
-const SIM_COOLDOWN_MS = 5_000;
-const lastSimTime = new Map<string, number>();
+const SIM_COOLDOWN_SECONDS = 5;
 
 export async function POST(
   request: Request,
@@ -44,12 +47,17 @@ export async function POST(
     );
   }
 
-  const now = Date.now();
-  const lastSim = lastSimTime.get(proposalId) ?? 0;
-  if (now - lastSim < SIM_COOLDOWN_MS) {
-    const retryAfter = Math.ceil((SIM_COOLDOWN_MS - (now - lastSim)) / 1000);
+  const rateCheck = await checkRateLimit(
+    "simulate",
+    proposalId,
+    SIM_COOLDOWN_SECONDS,
+  );
+  if (!rateCheck.allowed) {
     return NextResponse.json(
-      { error: "Simulation rate limit exceeded", retryAfterSeconds: retryAfter },
+      {
+        error: "Simulation rate limit exceeded",
+        retryAfterSeconds: rateCheck.retryAfterSeconds,
+      },
       { status: 429 },
     );
   }
@@ -65,10 +73,10 @@ export async function POST(
   const useDummyPass = bodyResult.data.useDummyPass ?? false;
 
   try {
-    lastSimTime.set(proposalId, Date.now());
-
     const payloadJson = proposal.payloadJson as Record<string, unknown>;
-    const feePayerPublicKey = payloadJson["feePayerPublicKey"] as string | undefined;
+    const feePayerPublicKey = payloadJson["feePayerPublicKey"] as
+      | string
+      | undefined;
 
     if (!feePayerPublicKey) {
       return NextResponse.json(
@@ -84,7 +92,10 @@ export async function POST(
     if (useDummyPass && sigs.length === 0) {
       const server = getRpcServer();
       const accountInfo = await server.getAccount(feePayerPublicKey);
-      const sourceAccount = new Account(feePayerPublicKey, accountInfo.sequenceNumber());
+      const sourceAccount = new Account(
+        feePayerPublicKey,
+        accountInfo.sequenceNumber(),
+      );
       const client = getVaultClient(proposal.vaultId);
       const signers = await client.listSigners(sourceAccount);
       dummySignerDescriptors = signers.map((s) => ({

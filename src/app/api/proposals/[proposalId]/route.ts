@@ -1,83 +1,76 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { xdr, StrKey } from "@stellar/stellar-sdk";
-import { getProposal, listSignatures, updateProposalStatus } from "@/lib/db/queries";
+import {
+  getProposal,
+  listSignatures,
+  updateProposalStatusAtomic,
+} from "@/lib/db/queries";
 import { isDatabaseConfigured } from "@/lib/db";
 import { getRpcServer } from "@/lib/stellar";
 import { parseBody } from "@/lib/request-guard";
+import { verifyProposalEnvelope } from "@/lib/tx-verify";
 
 const patchSchema = z.object({
-  status: z.enum(["submitted", "failed", "expired"]),
-  txHash: z
-    .string()
-    .regex(/^[a-f0-9]{64}$/)
-    .optional(),
+  txHash: z.string().regex(/^[a-f0-9]{64}$/),
 });
 
-const VALID_TRANSITIONS: Record<string, string[]> = {
-  collecting: ["submitted", "expired"],
-  ready: ["submitted", "expired"],
-  submitted: ["failed"],
-};
-
-function extractInvokedContractId(envelopeXdr: string): string | null {
-  try {
-    const envelope = xdr.TransactionEnvelope.fromXDR(envelopeXdr, "base64") as unknown as {
-      type: string;
-      v1?: { tx: { operations: Array<{ body: {
-        type: string;
-        invokeHostFunctionOp?: { hostFunction: {
-          type: string;
-          invokeContract?: { contractAddress: {
-            type: string;
-            contractId?: { value: Uint8Array } | Uint8Array;
-          } };
-        } };
-      } }> } };
-    };
-    if (envelope.type !== "envelopeTypeTx" || !envelope.v1) {
-      return null;
-    }
-    for (const op of envelope.v1.tx.operations) {
-      if (op.body.type !== "invokeHostFunction") continue;
-      const hf = op.body.invokeHostFunctionOp?.hostFunction;
-      if (!hf || hf.type !== "hostFunctionTypeInvokeContract") continue;
-      const ca = hf.invokeContract?.contractAddress;
-      if (!ca || ca.type !== "scAddressTypeContract") continue;
-      const raw = ca.contractId;
-      if (!raw) continue;
-      const bytes = raw instanceof Uint8Array ? raw : raw.value;
-      return StrKey.encodeContract(Buffer.from(bytes));
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
+const TERMINAL_STATUSES = new Set(["submitted", "failed", "expired"]);
+const SUBMITTABLE_STATUSES = ["collecting", "ready"];
 
 export async function GET(
   _request: Request,
   { params }: { params: Promise<{ proposalId: string }> },
 ) {
   if (!isDatabaseConfigured()) {
-    return NextResponse.json({ error: "Database not configured" }, { status: 503 });
+    return NextResponse.json(
+      { error: "Database not configured" },
+      { status: 503 },
+    );
   }
 
   const { proposalId } = await params;
   const proposal = await getProposal(proposalId);
   if (!proposal) {
-    return NextResponse.json({ error: "Proposal not found" }, { status: 404 });
+    return NextResponse.json(
+      { error: "Proposal not found" },
+      { status: 404 },
+    );
+  }
+
+  if (
+    !TERMINAL_STATUSES.has(proposal.status) &&
+    proposal.expirationLedger > 0
+  ) {
+    try {
+      const server = getRpcServer();
+      const latest = await server.getLatestLedger();
+      if (latest.sequence > proposal.expirationLedger) {
+        const expired = await updateProposalStatusAtomic(
+          proposalId,
+          "expired",
+          SUBMITTABLE_STATUSES,
+        );
+        if (expired) {
+          const updated = await getProposal(proposalId);
+          if (updated) {
+            const sigs = await listSignatures(proposalId);
+            return NextResponse.json({
+              ...updated,
+              signatures: redactSignatures(sigs),
+            });
+          }
+        }
+      }
+    } catch {
+      // Ledger check failed — return stale status rather than block reads
+    }
   }
 
   const sigs = await listSignatures(proposalId);
-  const redactedSigs = sigs.map((s) => ({
-    id: s.id,
-    signerIdHex: s.signerIdHex,
-    signerKind: s.signerKind,
-    signedVia: s.signedVia,
-    createdAt: s.createdAt,
-  }));
-  return NextResponse.json({ ...proposal, signatures: redactedSigs });
+  return NextResponse.json({
+    ...proposal,
+    signatures: redactSignatures(sigs),
+  });
 }
 
 export async function PATCH(
@@ -85,13 +78,26 @@ export async function PATCH(
   { params }: { params: Promise<{ proposalId: string }> },
 ) {
   if (!isDatabaseConfigured()) {
-    return NextResponse.json({ error: "Database not configured" }, { status: 503 });
+    return NextResponse.json(
+      { error: "Database not configured" },
+      { status: 503 },
+    );
   }
 
   const { proposalId } = await params;
   const proposal = await getProposal(proposalId);
   if (!proposal) {
-    return NextResponse.json({ error: "Proposal not found" }, { status: 404 });
+    return NextResponse.json(
+      { error: "Proposal not found" },
+      { status: 404 },
+    );
+  }
+
+  if (TERMINAL_STATUSES.has(proposal.status)) {
+    return NextResponse.json(
+      { error: `Proposal is already in terminal state '${proposal.status}'` },
+      { status: 409 },
+    );
   }
 
   const bodyResult = await parseBody(request, patchSchema);
@@ -102,62 +108,138 @@ export async function PATCH(
     );
   }
 
-  const { status, txHash } = bodyResult.data;
+  const { txHash } = bodyResult.data;
 
-  const allowed = VALID_TRANSITIONS[proposal.status];
-  if (!allowed || !allowed.includes(status)) {
+  // Check expiration before verifying tx
+  try {
+    const server = getRpcServer();
+    const latest = await server.getLatestLedger();
+    if (latest.sequence > proposal.expirationLedger) {
+      await updateProposalStatusAtomic(
+        proposalId,
+        "expired",
+        SUBMITTABLE_STATUSES,
+      );
+      return NextResponse.json(
+        { error: "Proposal has expired on-chain", status: "expired" },
+        { status: 409 },
+      );
+    }
+  } catch {
+    return NextResponse.json(
+      { error: "Failed to check ledger for expiration" },
+      { status: 502 },
+    );
+  }
+
+  let txResponse: {
+    status: string;
+    envelopeXdr?: unknown;
+  };
+
+  try {
+    const server = getRpcServer();
+    txResponse = (await server.getTransaction(txHash)) as typeof txResponse;
+  } catch {
+    return NextResponse.json(
+      { error: "Failed to query transaction on Soroban RPC" },
+      { status: 502 },
+    );
+  }
+
+  if (txResponse.status === "NOT_FOUND") {
+    return NextResponse.json(
+      { error: "Transaction not found on-chain" },
+      { status: 422 },
+    );
+  }
+
+  if (txResponse.status !== "SUCCESS" && txResponse.status !== "FAILED") {
     return NextResponse.json(
       {
-        error: `Cannot transition from '${proposal.status}' to '${status}'`,
+        error: `Unknown transaction status '${txResponse.status}'; cannot verify`,
+      },
+      { status: 422 },
+    );
+  }
+
+  // Fail closed: envelope MUST be present
+  const rawEnvelope = txResponse.envelopeXdr;
+  if (!rawEnvelope) {
+    return NextResponse.json(
+      {
+        error:
+          "RPC did not return transaction envelope; cannot verify — leaving proposal unverified",
+      },
+      { status: 422 },
+    );
+  }
+
+  let envelopeXdrBase64: string;
+  try {
+    envelopeXdrBase64 =
+      typeof rawEnvelope === "string"
+        ? rawEnvelope
+        : (rawEnvelope as { toXDR: (fmt: string) => string }).toXDR("base64");
+  } catch {
+    return NextResponse.json(
+      { error: "Failed to serialize transaction envelope" },
+      { status: 422 },
+    );
+  }
+
+  // Verify the envelope matches the proposal's expected invocation
+  const verification = verifyProposalEnvelope(envelopeXdrBase64, {
+    vaultId: proposal.vaultId,
+    kind: proposal.kind,
+    payloadJson: proposal.payloadJson as Record<string, unknown>,
+  });
+
+  if (!verification.valid) {
+    return NextResponse.json(
+      { error: `Transaction verification failed: ${verification.error}` },
+      { status: 422 },
+    );
+  }
+
+  // Derive status from on-chain evidence
+  const newStatus = txResponse.status === "SUCCESS" ? "submitted" : "failed";
+
+  const updated = await updateProposalStatusAtomic(
+    proposalId,
+    newStatus,
+    SUBMITTABLE_STATUSES,
+    txHash,
+  );
+
+  if (!updated) {
+    return NextResponse.json(
+      {
+        error:
+          "Status transition failed — proposal may have been updated concurrently",
       },
       { status: 409 },
     );
   }
 
-  if (status === "submitted") {
-    if (!txHash) {
-      return NextResponse.json(
-        { error: "txHash required when marking as submitted" },
-        { status: 400 },
-      );
-    }
+  const result = await getProposal(proposalId);
+  return NextResponse.json(result);
+}
 
-    try {
-      const server = getRpcServer();
-      const txResponse = await server.getTransaction(txHash);
-      if (txResponse.status !== "SUCCESS") {
-        return NextResponse.json(
-          {
-            error: `Transaction ${txHash} status is '${txResponse.status}', expected SUCCESS`,
-          },
-          { status: 422 },
-        );
-      }
-
-      const envelopeXdr = (txResponse as { envelopeXdr?: { toXDR: (fmt: string) => string } }).envelopeXdr;
-      if (envelopeXdr) {
-        const xdrBase64 = typeof envelopeXdr === "string"
-          ? envelopeXdr
-          : envelopeXdr.toXDR("base64");
-        const invokedContract = extractInvokedContractId(xdrBase64);
-        if (invokedContract && invokedContract !== proposal.vaultId) {
-          return NextResponse.json(
-            {
-              error: `Transaction invokes contract ${invokedContract}, expected vault ${proposal.vaultId}`,
-            },
-            { status: 422 },
-          );
-        }
-      }
-    } catch {
-      return NextResponse.json(
-        { error: "Failed to verify transaction on Soroban RPC" },
-        { status: 502 },
-      );
-    }
-  }
-
-  await updateProposalStatus(proposalId, status, txHash);
-  const updated = await getProposal(proposalId);
-  return NextResponse.json(updated);
+function redactSignatures(
+  sigs: Array<{
+    id: string;
+    signerIdHex: string;
+    signerKind: number;
+    signedVia: string;
+    createdAt: Date;
+  }>,
+) {
+  return sigs.map((s) => ({
+    id: s.id,
+    signerIdHex: s.signerIdHex,
+    signerKind: s.signerKind,
+    signedVia: s.signedVia,
+    createdAt: s.createdAt,
+  }));
 }
