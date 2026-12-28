@@ -6,7 +6,7 @@
 
 Post-quantum multi-signature vault manager for Stellar Protocol 30 (CAP-87). Web dashboard for deploying, managing, and monitoring hybrid Ed25519 + ML-DSA smart accounts on Soroban.
 
-**[Live App](https://latticekeep-app-gamma.vercel.app)** · **[Docs Portal](https://latticekeep.github.io/)** · **[SDK Reference](https://latticekeep.github.io/latticekeep-sdk/)** · **[Contracts Repo](https://github.com/LatticeKeep/latticekeep-contracts)** · **[SDK Repo](https://github.com/LatticeKeep/latticekeep-sdk)**
+**[Live App](https://latticekeep-app-gamma.vercel.app)** · **[Docs Portal](https://latticekeep-docs.vercel.app)** · **[SDK API Reference](https://latticekeep-docs.vercel.app/api/)** · **[Contracts Repo](https://github.com/LatticeKeep/latticekeep-contracts)** · **[SDK Repo](https://github.com/LatticeKeep/latticekeep-sdk)**
 
 ---
 
@@ -169,6 +169,12 @@ See [SECURITY.md](SECURITY.md) for the security policy, threat model, and vulner
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Maintainer & Contact
+
+- **Maintainer:** [@Mayorjeff](https://github.com/Mayorjeff)
+- **Issues & Discussions:** [GitHub Issues](https://github.com/LatticeKeep/latticekeep-app/issues)
+- **Security Reports:** [Private Vulnerability Reporting](https://github.com/LatticeKeep/latticekeep-app/security/advisories/new) — see [SECURITY.md](SECURITY.md)
 
 ## License
 

@@ -12,12 +12,14 @@ If you discover a security vulnerability in LatticeKeep, please report it respon
 
 **Do NOT open a public GitHub issue for security vulnerabilities.**
 
-Instead, send a detailed report to the maintainers via a private channel. Include:
+Use [GitHub Private Vulnerability Reporting](https://github.com/LatticeKeep/latticekeep-app/security/advisories/new) to file a confidential advisory. Include:
 
 1. A description of the vulnerability
 2. Steps to reproduce the issue
 3. The potential impact
 4. Any suggested fixes (optional)
+
+**Maintainer:** [@Mayorjeff](https://github.com/Mayorjeff)
 
 We will acknowledge receipt within 48 hours and aim to provide a fix within 7 days for critical issues.
 
