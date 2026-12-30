@@ -98,6 +98,16 @@ CAP-87 hybrid post-quantum authentication is implemented at the contract level:
 
 **Testnet enforcement** — The RPC server configuration validates: (1) the network passphrase must match the exact Stellar Testnet passphrase, (2) the RPC URL must not match known Mainnet endpoints or contain "mainnet" in the hostname, (3) remote RPC URLs must use HTTPS (localhost/127.0.0.1/::1 are exempt), (4) all API route RPC operations use `getVerifiedRpcServer()`, which calls the endpoint's `getNetwork()` method and confirms the reported passphrase matches the expected Testnet passphrase before returning the server — a failed or mismatched response blocks the operation. Concurrent requests share a single verification promise to avoid duplicate RPC calls during initialization. Verification is cached after success; failure clears the promise so subsequent requests retry. The SDK's `createRpcServer` is called with `allowMainnet: false`.
 
+### Cron Endpoint Authentication
+
+The `GET /api/cron/sync` endpoint triggers vault event synchronization across all registered vaults. It is protected by a `CRON_SECRET` environment variable and **fails closed**:
+
+1. If `CRON_SECRET` is missing, empty, or whitespace-only, the endpoint returns 503 without processing any requests — it does not fall back to a permissive state.
+2. The `Authorization` header must be present and use the `Bearer` scheme with a token matching the configured secret exactly.
+3. Missing, malformed, or incorrect authorization headers return 401.
+4. No database queries or synchronization occur before successful authentication.
+5. The configured secret value is never exposed in error responses or logs.
+
 ### Known Limitations
 
 - **No authentication/authorization layer.** API routes are unauthenticated. There is no session management, no wallet-based challenge-response, and no way to verify caller identity. Four write operations (vault registration, proposal creation, manual sync, simulation) are disabled entirely because they cannot be authorized. Signature submission is the only self-authenticating write operation — it is limited to signatures independently verified against the stored proposal and on-chain signer registry.
