@@ -1,5 +1,5 @@
 import { xdr, rpc } from "@stellar/stellar-sdk";
-import { getRpcServer } from "./stellar";
+import { getVerifiedRpcServer } from "./stellar";
 import { getMaxEventLedger, upsertEvents, updateVaultLedger } from "./db/queries";
 import type { NewIndexedEvent } from "./db/schema";
 
@@ -14,7 +14,7 @@ export interface SyncResult {
 const RPC_RETENTION_WINDOW = 10_000;
 
 export async function syncVaultEvents(vaultId: string): Promise<SyncResult> {
-  const server = getRpcServer();
+  const server = await getVerifiedRpcServer();
   const lastIndexed = await getMaxEventLedger(vaultId);
 
   const latestLedgerResponse = await server.getLatestLedger();

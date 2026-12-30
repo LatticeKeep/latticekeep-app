@@ -42,9 +42,10 @@ graph TD
 ## Features
 
 - **Interactive Flow Visualizer** (`<VaultFlowVisualizer/>`) — SVG-based 3-zone protocol diagram with Explorer, Live Trace, and Scenario Stepper modes
-- **Vault Deployer** — Deploy new hybrid vaults with configurable signers, auth modes, and spending policies
-- **Proposal Composer** — Create, sign (Ed25519 + ML-DSA), simulate (two-pass), and submit governance proposals on-chain
-- **Two-Pass Simulator** — Accurate fee estimation including ML-DSA `__check_auth` CPU cost
+- **Vault Deployer** — Deploy new hybrid vaults with configurable signers, auth modes, and spending policies *(disabled pending authentication)*
+- **Proposal Composer** — Create governance proposals on-chain *(disabled pending authentication)*
+- **Proposal Signing** — Sign proposals with Ed25519 (via Freighter) or ML-DSA (browser-generated keys), with server-side cryptographic verification
+- **Two-Pass Simulator** — Accurate fee estimation including ML-DSA `__check_auth` CPU cost *(disabled pending authentication)*
 - **Timelocked Governance** — Proposal lifecycle with timelock enforcement and grace periods
 - **Live On-Chain State** — Real-time signers, policies, spend usage, timelock, and recovery views from Soroban RPC
 - **Event Indexer** — Background sync of Soroban contract events with RPC retention window handling
@@ -63,23 +64,29 @@ graph TD
 | Crypto | `@noble/post-quantum` (ML-DSA), `@stellar/stellar-sdk` v17 (Ed25519) |
 | Database | PostgreSQL via Neon serverless + Drizzle ORM |
 | Styling | Tailwind CSS with custom `lattice-*` theme |
-| Testing | Vitest (72 tests) |
+| Testing | Vitest (195 tests) |
 | CI/CD | GitHub Actions + Vercel |
 
 ## API Routes
 
-| Route | Method | Description |
-|-------|--------|------------|
-| `/api/health` | GET | Health check (DB connectivity, config status) |
-| `/api/vaults` | GET, POST | List vaults / register new vault |
-| `/api/vaults/[id]` | GET | Vault details with on-chain state |
-| `/api/vaults/[id]/sync` | POST | Trigger event indexing for a vault |
-| `/api/vaults/[id]/events` | GET | Indexed contract events |
-| `/api/vaults/[id]/proposals` | GET | Proposals for a vault |
-| `/api/proposals/[id]` | GET, PATCH | Proposal details / update status |
-| `/api/proposals/[id]/signatures` | POST | Submit partial signature |
-| `/api/proposals/[id]/simulate` | POST | Two-pass simulation with real auth |
-| `/api/cron/sync` | POST | Cron-triggered event sync (requires `CRON_SECRET`) |
+| Route | Method | Status | Description |
+|-------|--------|--------|------------|
+| `/api/health` | GET | Active | Health check (DB connectivity, config status) |
+| `/api/vaults` | GET | Active | List registered vaults |
+| `/api/vaults` | POST | **Disabled** | Vault registration — disabled pending authentication |
+| `/api/vaults/[id]` | GET | Active | Vault details with on-chain state |
+| `/api/vaults/[id]/sync` | POST | **Disabled** | Manual event sync — disabled pending authentication |
+| `/api/vaults/[id]/events` | GET | Active | Indexed contract events |
+| `/api/vaults/[id]/proposals` | GET | Active | Proposals for a vault |
+| `/api/vaults/[id]/proposals` | POST | **Disabled** | Proposal creation — disabled pending authentication |
+| `/api/proposals/[id]` | GET | Active | Proposal details (rate-limited RPC expiration check) |
+| `/api/proposals/[id]` | PATCH | Active | Verify on-chain transaction status (rate-limited) |
+| `/api/proposals/[id]/signatures` | GET | Active | List proposal signatures |
+| `/api/proposals/[id]/signatures` | POST | Active | Submit cryptographically verified signature (rate-limited) |
+| `/api/proposals/[id]/simulate` | POST | **Disabled** | Two-pass simulation — disabled pending authentication |
+| `/api/cron/sync` | GET | Active | Cron-triggered event sync (requires `CRON_SECRET` Bearer token) |
+
+> **Note:** Four POST operations (vault registration, proposal creation, manual sync, simulation) are deliberately disabled because no general authentication or authorization system exists. These endpoints return 403. The dashboard UI shows these operations as unavailable with an explanatory notice. See [SECURITY.md](SECURITY.md) for details.
 
 ## Database Schema (Drizzle + Neon Postgres)
 
@@ -132,7 +139,7 @@ Reference `.env.example` for the full template:
 npm run dev        # Development server (port 3000)
 npm run typecheck  # TypeScript strict checking
 npm run lint       # ESLint
-npm test           # 72 tests (Vitest)
+npm test           # 195 tests (Vitest)
 npm run build      # Production build
 ```
 
@@ -141,6 +148,38 @@ All four checks must pass before committing:
 ```bash
 npm run typecheck && npm run lint && npm test && npm run build
 ```
+
+## Database Schema Rollout
+
+This project uses **`drizzle-kit push`** (schema-first, no migration journal). The SQL files in `drizzle/` are reference snapshots.
+
+### New installation
+
+```bash
+npx drizzle-kit push
+```
+
+This creates all tables (`vaults`, `proposals`, `partial_signatures`, `indexed_events`, `rate_limits`) from the Drizzle schema.
+
+### Existing installation (adding `rate_limits`)
+
+If your database already has the core tables but is missing `rate_limits`, apply the security migration manually:
+
+```bash
+psql "$DATABASE_URL" -f drizzle/0001_security.sql
+```
+
+Or run `npx drizzle-kit push`, which reconciles the live schema with the Drizzle definitions and adds missing tables.
+
+### Rate-limits table cleanup
+
+The `rate_limits` table grows one row per `(resource, identifier)` pair. Identifiers are derived from contract IDs (user-supplied, but validated to 56-char Stellar format). To prevent unbounded growth, schedule periodic cleanup of stale entries:
+
+```sql
+DELETE FROM rate_limits WHERE last_action_at < NOW() - interval '7 days';
+```
+
+Run this via a cron job or database-level scheduled task (e.g., `pg_cron`).
 
 ## Deployment ($0 Vercel Hobby + Neon Free Tier)
 

@@ -24,7 +24,7 @@ import {
 } from "@latticekeep/sdk";
 import { STELLAR_NETWORK_PASSPHRASE, VERIFIER_CONTRACT_ID } from "@/lib/config";
 import { getRpcServer } from "@/lib/stellar";
-import { TransactionBuilder, Account } from "@stellar/stellar-sdk";
+import { Account } from "@stellar/stellar-sdk";
 
 function toHex(bytes: Uint8Array): string {
   return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -42,7 +42,7 @@ interface SimulationResult {
 
 export function ProposalActionsPanel({
   proposal,
-  signatures,
+  signatures: _signatures,
   onSignatureAdded,
   onSimulated,
   onSubmitted,
@@ -56,13 +56,11 @@ export function ProposalActionsPanel({
   const wallet = useWallet();
   const [signingEd, setSigningEd] = useState(false);
   const [signingMlDsa, setSigningMlDsa] = useState(false);
-  const [simulating, setSimulating] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [cliPayloadHex, setCliPayloadHex] = useState<string | null>(null);
   const [offlineJsonInput, setOfflineJsonInput] = useState("");
   const [importingOffline, setImportingOffline] = useState(false);
-  const [submittedHash, setSubmittedHash] = useState<string | null>(null);
+  const [submittedHash] = useState<string | null>(null);
 
   async function postSignature(signerIdHex: string, signerKind: number, sigDataBase64: string, signedVia: string) {
     const res = await fetch(`/api/proposals/${proposal.id}/signatures`, {
@@ -175,97 +173,8 @@ export function ProposalActionsPanel({
     }
   }
 
-  async function handleSimulate() {
-    setSimulating(true);
-    setError(null);
-    try {
-      const res = await fetch(`/api/proposals/${proposal.id}/simulate`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ useDummyPass: signatures.length === 0 }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error ?? "Simulation failed");
-      onSimulated(data.simulation);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Simulation failed");
-    } finally {
-      setSimulating(false);
-    }
-  }
-
-  async function handleSubmit() {
-    if (!wallet.adapter || !wallet.publicKey) return;
-    setSubmitting(true);
-    setError(null);
-    try {
-      const simRes = await fetch(`/api/proposals/${proposal.id}/simulate`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ useDummyPass: false }),
-      });
-      const simData = await simRes.json();
-
-      if (!simRes.ok || !simData.simulation?.success) {
-        const simResult = simData.simulation as SimulationResult | undefined;
-        if (simResult) onSimulated(simResult);
-        throw new Error(
-          simResult?.vaultError
-            ? `Simulation failed: ${simResult.vaultError.name} (${simResult.vaultError.code})`
-            : simData.error ?? "Simulation failed",
-        );
-      }
-
-      onSimulated(simData.simulation);
-
-      const assembledTxXdr = simData.assembledTxXdr as string;
-      if (!assembledTxXdr) {
-        throw new Error("No assembled transaction from simulation");
-      }
-
-      const signedXdr = await wallet.adapter.signTransaction(assembledTxXdr, STELLAR_NETWORK_PASSPHRASE);
-
-      const server = getRpcServer();
-      const signedTx = TransactionBuilder.fromXDR(signedXdr, STELLAR_NETWORK_PASSPHRASE);
-      const response = await server.sendTransaction(signedTx);
-
-      if (response.status === "ERROR") {
-        throw new Error("Transaction submission rejected by RPC");
-      }
-
-      let txResult = await server.getTransaction(response.hash);
-      let attempts = 0;
-      while (txResult.status === "NOT_FOUND" && attempts < 30) {
-        await new Promise((r) => setTimeout(r, 2000));
-        txResult = await server.getTransaction(response.hash);
-        attempts++;
-      }
-
-      if (txResult.status !== "SUCCESS") {
-        await fetch(`/api/proposals/${proposal.id}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ status: "failed" }),
-        }).catch(() => {});
-        throw new Error(`Transaction failed: ${txResult.status}`);
-      }
-
-      await fetch(`/api/proposals/${proposal.id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status: "submitted", txHash: response.hash }),
-      }).catch(() => {});
-
-      await fetch(`/api/vaults/${proposal.vaultId}/sync`, { method: "POST" }).catch(() => {});
-
-      setSubmittedHash(response.hash);
-      onSubmitted(response.hash);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Submission failed");
-    } finally {
-      setSubmitting(false);
-    }
-  }
+  void onSimulated;
+  void onSubmitted;
 
   return (
     <div className="space-y-3">
@@ -297,21 +206,21 @@ export function ProposalActionsPanel({
         </button>
 
         <button
-          onClick={handleSimulate}
-          disabled={simulating}
-          className="flex items-center gap-1.5 rounded-md bg-lattice-panel border border-lattice-border px-3 py-1.5 text-xs text-lattice-muted hover:text-white disabled:opacity-30"
+          disabled
+          title="Simulation is unavailable pending authentication"
+          className="flex items-center gap-1.5 rounded-md bg-lattice-panel border border-lattice-border px-3 py-1.5 text-xs text-lattice-muted opacity-30 cursor-not-allowed"
         >
-          {simulating ? <Loader2 className="h-3 w-3 animate-spin" /> : <Play className="h-3 w-3" />}
-          Simulate (Two-Pass)
+          <Play className="h-3 w-3" />
+          Simulate (Unavailable)
         </button>
 
         <button
-          onClick={handleSubmit}
-          disabled={submitting || !wallet.adapter || proposal.status !== "collecting" || signatures.length === 0}
-          className="flex items-center gap-1.5 rounded-md bg-lattice-accent px-3 py-1.5 text-xs font-medium text-white disabled:opacity-30"
+          disabled
+          title="Transaction submission is unavailable pending authentication"
+          className="flex items-center gap-1.5 rounded-md bg-lattice-accent px-3 py-1.5 text-xs font-medium text-white opacity-30 cursor-not-allowed"
         >
-          {submitting ? <Loader2 className="h-3 w-3 animate-spin" /> : <Send className="h-3 w-3" />}
-          Submit On-Chain
+          <Send className="h-3 w-3" />
+          Submit (Unavailable)
         </button>
       </div>
 
