@@ -154,6 +154,24 @@ function buildProposalAction(payloadJson: Record<string, unknown>): ProposalActi
   }
 }
 
+export function extractVaultInvocation(
+  authEntries: xdr.SorobanAuthorizationEntry[],
+): xdr.SorobanAuthorizedInvocation | undefined {
+  for (const entry of authEntries) {
+    const entryObj = entry as unknown as {
+      credentials: { type: string };
+      rootInvocation: xdr.SorobanAuthorizedInvocation;
+    };
+    if (
+      entryObj.credentials.type === "sorobanCredentialsAddress" ||
+      entryObj.credentials.type === "sorobanCredentialsAddressV2"
+    ) {
+      return entryObj.rootInvocation;
+    }
+  }
+  return undefined;
+}
+
 export interface PrepareAuthDataResult {
   authEntryXdr: string;
   payloadHashHex: string;
@@ -185,27 +203,19 @@ export async function prepareProposalAuthData(params: {
   const sim = await server.simulateTransaction(baseTx);
   const simJson = JSON.parse(JSON.stringify(sim)) as Record<string, unknown>;
 
-  let rootInvocation: xdr.SorobanAuthorizedInvocation | undefined;
-
   const results = simJson["results"] as Array<{ auth?: string[] }> | undefined;
+  const authEntries: xdr.SorobanAuthorizationEntry[] = [];
   if (results) {
     for (const r of results) {
       if (r.auth) {
         for (const authXdrStr of r.auth) {
-          const entryRaw = xdr.SorobanAuthorizationEntry.fromXDR(authXdrStr, "base64");
-          const entryObj = entryRaw as unknown as {
-            credentials: { type: string };
-            rootInvocation: xdr.SorobanAuthorizedInvocation;
-          };
-          if (entryObj.credentials.type === "sorobanCredentialsAddress") {
-            rootInvocation = entryObj.rootInvocation;
-            break;
-          }
+          authEntries.push(xdr.SorobanAuthorizationEntry.fromXDR(authXdrStr, "base64"));
         }
       }
-      if (rootInvocation) break;
     }
   }
+
+  const rootInvocation = extractVaultInvocation(authEntries);
 
   if (!rootInvocation) {
     throw new Error("Pass-1 simulation did not return a SorobanAddressCredentials auth entry for the vault");
@@ -224,6 +234,7 @@ export async function prepareProposalAuthData(params: {
     vaultAddress: vaultId,
     nonce,
     signatureExpirationLedger: expirationLedger,
+    networkPassphrase: STELLAR_NETWORK_PASSPHRASE,
   });
 
   const payloadHash = computeSorobanAuthPayloadHash(payloadParams);
