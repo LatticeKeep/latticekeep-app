@@ -4,8 +4,20 @@ import { isDatabaseConfigured } from "@/lib/db";
 import { syncVaultEvents } from "@/lib/sync-events";
 
 export async function GET(request: Request) {
+  const cronSecret = process.env["CRON_SECRET"];
+  if (!cronSecret || !cronSecret.trim()) {
+    return NextResponse.json(
+      { error: "Server configuration error" },
+      { status: 503 },
+    );
+  }
+
   const authHeader = request.headers.get("authorization");
-  if (authHeader !== `Bearer ${process.env["CRON_SECRET"]}`) {
+  if (
+    !authHeader ||
+    !authHeader.startsWith("Bearer ") ||
+    authHeader.slice(7) !== cronSecret
+  ) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
