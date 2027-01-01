@@ -31,11 +31,14 @@ export function decimalToStroops(amount: string): bigint {
   const fracPart = (parts[1] ?? "").padEnd(7, "0");
 
   if (fracPart.length > 7) {
-    throw new Error(`Amount "${amount}" exceeds 7 decimal places (stroops precision)`);
+    throw new Error(
+      `Amount "${amount}" exceeds 7 decimal places (stroops precision)`,
+    );
   }
 
   const stroops = BigInt(wholePart) * 10_000_000n + BigInt(fracPart);
-  if (stroops <= 0n) throw new Error(`Amount must be positive, got "${amount}"`);
+  if (stroops <= 0n)
+    throw new Error(`Amount must be positive, got "${amount}"`);
   return stroops;
 }
 
@@ -46,7 +49,9 @@ function resolveAssetContractId(asset: string): string {
   if (/^C[A-Z2-7]{55}$/.test(asset)) {
     return asset;
   }
-  throw new Error(`Invalid asset: "${asset}". Use "native" or a C... SAC contract ID.`);
+  throw new Error(
+    `Invalid asset: "${asset}". Use "native" or a C... SAC contract ID.`,
+  );
 }
 
 function fromHex(hex: string): Uint8Array {
@@ -58,7 +63,9 @@ function fromHex(hex: string): Uint8Array {
 }
 
 function toHex(bytes: Uint8Array): string {
-  return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
 }
 
 export function buildOperationFromProposal(
@@ -74,7 +81,11 @@ export function buildOperationFromProposal(
     const amount = payloadJson["amount"] as string;
     const assetContractId = resolveAssetContractId(asset);
     const amountStroops = decimalToStroops(amount);
-    return client.buildTransferOperation(destination, assetContractId, amountStroops);
+    return client.buildTransferOperation(
+      destination,
+      assetContractId,
+      amountStroops,
+    );
   }
 
   if (kind === "governance") {
@@ -83,13 +94,17 @@ export function buildOperationFromProposal(
   }
 
   if (kind === "recovery") {
-    const newOwners = (payloadJson["newOwners"] as Array<{ id: string; kind: number; role: number }>).map(
-      (o): InitialSigner => ({
-        id: fromHex(o.id),
-        kind: o.kind,
-        role: o.role,
-      }),
-    );
+    const newOwners = (
+      payloadJson["newOwners"] as Array<{
+        id: string;
+        kind: number;
+        role: number;
+      }>
+    ).map((o): InitialSigner => ({
+      id: fromHex(o.id),
+      kind: o.kind,
+      role: o.role,
+    }));
     const newAuthMode = payloadJson["newAuthMode"] as AuthMode;
     return client.buildProposeRecoveryOperation(newOwners, newAuthMode);
   }
@@ -97,7 +112,9 @@ export function buildOperationFromProposal(
   throw new Error(`Unknown proposal kind: "${kind}"`);
 }
 
-function buildProposalAction(payloadJson: Record<string, unknown>): ProposalAction {
+function buildProposalAction(
+  payloadJson: Record<string, unknown>,
+): ProposalAction {
   const tag = payloadJson["action"] as string;
 
   switch (tag) {
@@ -154,6 +171,24 @@ function buildProposalAction(payloadJson: Record<string, unknown>): ProposalActi
   }
 }
 
+export function extractVaultInvocation(
+  authEntries: xdr.SorobanAuthorizationEntry[],
+): xdr.SorobanAuthorizedInvocation | undefined {
+  for (const entry of authEntries) {
+    const entryObj = entry as unknown as {
+      credentials: { type: string };
+      rootInvocation: xdr.SorobanAuthorizedInvocation;
+    };
+    if (
+      entryObj.credentials.type === "sorobanCredentialsAddress" ||
+      entryObj.credentials.type === "sorobanCredentialsAddressV2"
+    ) {
+      return entryObj.rootInvocation;
+    }
+  }
+  return undefined;
+}
+
 export interface PrepareAuthDataResult {
   authEntryXdr: string;
   payloadHashHex: string;
@@ -172,7 +207,10 @@ export async function prepareProposalAuthData(params: {
 
   const operation = buildOperationFromProposal(vaultId, kind, payloadJson);
   const accountInfo = await server.getAccount(feePayerPublicKey);
-  const sourceAccount = new Account(feePayerPublicKey, accountInfo.sequenceNumber());
+  const sourceAccount = new Account(
+    feePayerPublicKey,
+    accountInfo.sequenceNumber(),
+  );
 
   const baseTx = new TransactionBuilder(sourceAccount, {
     fee: "10000000",
@@ -185,36 +223,32 @@ export async function prepareProposalAuthData(params: {
   const sim = await server.simulateTransaction(baseTx);
   const simJson = JSON.parse(JSON.stringify(sim)) as Record<string, unknown>;
 
-  let rootInvocation: xdr.SorobanAuthorizedInvocation | undefined;
-
   const results = simJson["results"] as Array<{ auth?: string[] }> | undefined;
+  const authEntries: xdr.SorobanAuthorizationEntry[] = [];
   if (results) {
     for (const r of results) {
       if (r.auth) {
         for (const authXdrStr of r.auth) {
-          const entryRaw = xdr.SorobanAuthorizationEntry.fromXDR(authXdrStr, "base64");
-          const entryObj = entryRaw as unknown as {
-            credentials: { type: string };
-            rootInvocation: xdr.SorobanAuthorizedInvocation;
-          };
-          if (entryObj.credentials.type === "sorobanCredentialsAddress") {
-            rootInvocation = entryObj.rootInvocation;
-            break;
-          }
+          authEntries.push(
+            xdr.SorobanAuthorizationEntry.fromXDR(authXdrStr, "base64"),
+          );
         }
       }
-      if (rootInvocation) break;
     }
   }
 
+  const rootInvocation = extractVaultInvocation(authEntries);
+
   if (!rootInvocation) {
-    throw new Error("Pass-1 simulation did not return a SorobanAddressCredentials auth entry for the vault");
+    throw new Error(
+      "Pass-1 simulation did not return a SorobanAddressCredentials auth entry for the vault",
+    );
   }
 
   const nonceBytes = new Uint8Array(8);
   crypto.getRandomValues(nonceBytes);
   const dataView = new DataView(nonceBytes.buffer);
-  const nonce = dataView.getBigUint64(0) & 0x7FFFFFFFFFFFFFFFn;
+  const nonce = dataView.getBigUint64(0) & 0x7fffffffffffffffn;
 
   const latestLedgerRes = await server.getLatestLedger();
   const expirationLedger = latestLedgerRes.sequence + 17_280;
@@ -224,6 +258,7 @@ export async function prepareProposalAuthData(params: {
     vaultAddress: vaultId,
     nonce,
     signatureExpirationLedger: expirationLedger,
+    networkPassphrase: STELLAR_NETWORK_PASSPHRASE,
   });
 
   const payloadHash = computeSorobanAuthPayloadHash(payloadParams);
@@ -258,17 +293,34 @@ export async function buildSignedOrSimulatedProposalTx(params: {
     nonce: string;
     expirationLedger: number;
   };
-  signatures: Array<{ signerIdHex: string; signerKind: number; sigDataBase64: string }>;
+  signatures: Array<{
+    signerIdHex: string;
+    signerKind: number;
+    sigDataBase64: string;
+  }>;
   feePayerPublicKey: string;
   useDummyPass: boolean;
   dummySignerDescriptors?: DummySignerDescriptor[];
 }): Promise<BuildSignedTxResult> {
-  const { proposal, signatures, feePayerPublicKey, useDummyPass, dummySignerDescriptors } = params;
+  const {
+    proposal,
+    signatures,
+    feePayerPublicKey,
+    useDummyPass,
+    dummySignerDescriptors,
+  } = params;
   const server = getRpcServer();
 
-  const operation = buildOperationFromProposal(proposal.vaultId, proposal.kind, proposal.payloadJson);
+  const operation = buildOperationFromProposal(
+    proposal.vaultId,
+    proposal.kind,
+    proposal.payloadJson,
+  );
   const accountInfo = await server.getAccount(feePayerPublicKey);
-  const sourceAccount = new Account(feePayerPublicKey, accountInfo.sequenceNumber());
+  const sourceAccount = new Account(
+    feePayerPublicKey,
+    accountInfo.sequenceNumber(),
+  );
 
   let sigInputs: SignerSignatureInput[];
 
