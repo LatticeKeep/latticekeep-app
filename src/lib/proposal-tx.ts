@@ -1,4 +1,11 @@
-import { Asset, xdr, Account, TransactionBuilder } from "@stellar/stellar-sdk";
+import {
+  Asset,
+  xdr,
+  rpc,
+  Account,
+  Address,
+  TransactionBuilder,
+} from "@stellar/stellar-sdk";
 import {
   buildUnsignedAuthEntry,
   computeSorobanAuthPayloadHash,
@@ -173,17 +180,34 @@ function buildProposalAction(
 
 export function extractVaultInvocation(
   authEntries: xdr.SorobanAuthorizationEntry[],
+  vaultAddress: string,
 ): xdr.SorobanAuthorizedInvocation | undefined {
   for (const entry of authEntries) {
-    const entryObj = entry as unknown as {
-      credentials: { type: string };
-      rootInvocation: xdr.SorobanAuthorizedInvocation;
-    };
+    const creds = entry.credentials;
+    const credType = creds.type as string;
+
     if (
-      entryObj.credentials.type === "sorobanCredentialsAddress" ||
-      entryObj.credentials.type === "sorobanCredentialsAddressV2"
+      credType !== "sorobanCredentialsAddress" &&
+      credType !== "sorobanCredentialsAddressV2"
     ) {
-      return entryObj.rootInvocation;
+      continue;
+    }
+
+    const addrCreds =
+      (creds as unknown as Record<string, unknown>).addressV2 ??
+      (creds as unknown as Record<string, unknown>).address;
+    if (!addrCreds) continue;
+
+    const scAddress = (addrCreds as { address: xdr.ScAddress }).address;
+    if (!scAddress) continue;
+
+    try {
+      const entryAddress = Address.fromScAddress(scAddress).toString();
+      if (entryAddress === vaultAddress) {
+        return entry.rootInvocation;
+      }
+    } catch {
+      continue;
     }
   }
   return undefined;
@@ -221,27 +245,35 @@ export async function prepareProposalAuthData(params: {
     .build();
 
   const sim = await server.simulateTransaction(baseTx);
-  const simJson = JSON.parse(JSON.stringify(sim)) as Record<string, unknown>;
 
-  const results = simJson["results"] as Array<{ auth?: string[] }> | undefined;
-  const authEntries: xdr.SorobanAuthorizationEntry[] = [];
-  if (results) {
-    for (const r of results) {
-      if (r.auth) {
-        for (const authXdrStr of r.auth) {
-          authEntries.push(
-            xdr.SorobanAuthorizationEntry.fromXDR(authXdrStr, "base64"),
-          );
-        }
-      }
-    }
+  if (rpc.Api.isSimulationError(sim)) {
+    throw new Error(
+      `Simulation failed: ${sim.error ?? "unknown simulation error"}`,
+    );
   }
 
-  const rootInvocation = extractVaultInvocation(authEntries);
+  if (!rpc.Api.isSimulationSuccess(sim)) {
+    throw new Error("Simulation returned an unexpected response type");
+  }
+
+  const rawAuth = sim.result?.auth;
+  if (!rawAuth || rawAuth.length === 0) {
+    throw new Error(
+      "Simulation succeeded but returned no authorization entries",
+    );
+  }
+
+  const authEntries: xdr.SorobanAuthorizationEntry[] = rawAuth.map((a) =>
+    typeof a === "string"
+      ? xdr.SorobanAuthorizationEntry.fromXDR(a, "base64")
+      : a,
+  );
+
+  const rootInvocation = extractVaultInvocation(authEntries, vaultId);
 
   if (!rootInvocation) {
     throw new Error(
-      "Pass-1 simulation did not return a SorobanAddressCredentials auth entry for the vault",
+      `Pass-1 simulation did not return an address-credential authorization entry matching vault ${vaultId}`,
     );
   }
 
@@ -278,6 +310,10 @@ export interface BuildSignedTxResult {
     cpuInstructions: number;
     readBytes: number;
     writeBytes: number;
+    minResourceFeeStroops: string;
+    inclusionFeeStroops: string;
+    totalFeeStroops: string;
+    /** @deprecated Use minResourceFeeStroops instead. This is the resource fee, not the total fee. */
     estimatedFeeStroops: string;
     envelopeBytes: number;
   };
@@ -359,7 +395,10 @@ export async function buildSignedOrSimulatedProposalTx(params: {
         cpuInstructions: m.cpuInstructions,
         readBytes: m.readBytes,
         writeBytes: m.writeBytes,
-        estimatedFeeStroops: m.estimatedFeeStroops.toString(),
+        minResourceFeeStroops: m.minResourceFeeStroops.toString(),
+        inclusionFeeStroops: m.inclusionFeeStroops.toString(),
+        totalFeeStroops: m.totalFeeStroops.toString(),
+        estimatedFeeStroops: m.minResourceFeeStroops.toString(),
         envelopeBytes: m.envelopeBytes,
       },
     };

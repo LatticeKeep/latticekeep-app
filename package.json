@@ -21,7 +21,7 @@
     "format:check": "prettier --check \"src/**/*.{ts,tsx}\" \"test/**/*.ts\""
   },
   "dependencies": {
-    "@latticekeep/sdk": "github:LatticeKeep/latticekeep-sdk#main",
+    "@latticekeep/sdk": "github:LatticeKeep/latticekeep-sdk#854f14c7a966be8753b6aa4e4843918e78d7e366",
     "@neondatabase/serverless": "^0.10.4",
     "@stellar/freighter-api": "^3.0.0",
     "@stellar/stellar-sdk": "^17.4.0",
