@@ -9,12 +9,28 @@ import {
   CheckCircle,
   FileText,
   Plus,
+  ExternalLink,
 } from "lucide-react";
 import type { Vault } from "@/lib/db/schema";
 import type { Proposal } from "@/lib/db/schema";
 import { VaultFlowVisualizer } from "@/components/visualizer/VaultFlowVisualizer";
 import { ProposalComposer } from "@/components/vault/ProposalComposer";
 import { VaultTabs } from "@/components/vault/VaultTabs";
+
+const STELLAR_EXPERT_NETWORKS: Record<string, string> = {
+  testnet: "testnet",
+  public: "public",
+  mainnet: "public",
+};
+
+function getStellarExpertTxUrl(
+  network: string,
+  txHash: string,
+): string | null {
+  const slug = STELLAR_EXPERT_NETWORKS[network.toLowerCase()];
+  if (!slug) return null;
+  return `https://stellar.expert/explorer/${slug}/tx/${txHash}`;
+}
 
 function CopyButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
@@ -34,6 +50,51 @@ function CopyButton({ text }: { text: string }) {
         <Copy className="h-3.5 w-3.5" />
       )}
     </button>
+  );
+}
+
+function DeploymentTransaction({
+  network,
+  txHash,
+}: {
+  network: string;
+  txHash: string | null;
+}) {
+  if (!txHash) {
+    return (
+      <div>
+        <p className="text-lattice-muted">Deployment Transaction</p>
+        <p className="text-xs text-lattice-muted">N/A</p>
+      </div>
+    );
+  }
+
+  const url = getStellarExpertTxUrl(network, txHash);
+  const shortHash = `${txHash.slice(0, 8)}…${txHash.slice(-8)}`;
+
+  return (
+    <div>
+      <p className="text-lattice-muted">Deployment Transaction</p>
+      <div className="flex items-center gap-1.5">
+        {url ? (
+          <a
+            href={url}
+            target="_blank"
+            rel="noopener noreferrer"
+            title={txHash}
+            className="inline-flex items-center gap-1 font-mono text-xs text-lattice-accent transition-colors hover:text-white"
+          >
+            {shortHash}
+            <ExternalLink className="h-3 w-3" />
+          </a>
+        ) : (
+          <span className="font-mono text-xs text-white" title={txHash}>
+            {shortHash}
+          </span>
+        )}
+        <CopyButton text={txHash} />
+      </div>
+    </div>
   );
 }
 
@@ -119,7 +180,7 @@ export default function VaultDetailPage({
           </span>
         </div>
 
-        <div className="mt-4 grid grid-cols-2 gap-4 border-t border-lattice-border pt-4 text-sm sm:grid-cols-3">
+        <div className="mt-4 grid grid-cols-2 gap-4 border-t border-lattice-border pt-4 text-sm sm:grid-cols-4">
           <div>
             <p className="text-lattice-muted">Verifier</p>
             <p className="font-mono text-xs text-white">
@@ -140,6 +201,10 @@ export default function VaultDetailPage({
               {new Date(vault.createdAt).toLocaleDateString()}
             </p>
           </div>
+          <DeploymentTransaction
+            network={vault.network}
+            txHash={vault.createdTxHash}
+          />
         </div>
       </div>
 
